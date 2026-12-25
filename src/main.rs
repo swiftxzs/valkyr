@@ -21,6 +21,7 @@ mod irq;
 mod keymapper;
 mod launcher;
 mod memory;
+mod overlay;
 mod pc_devices;
 mod pci;
 mod serial;
@@ -56,7 +57,9 @@ fn print_help() {
            --restore-bloat             Re-enable default Android apps & 1.0x animations on a running instance\n\
            --fps <60|120>              Display VSync refresh rate for --android --gpu-3d (default: 120 in gaming, 60 otherwise)\n\
            --cold-boot                 Skip Quick-Boot snapshot load/save for a clean cold boot\n\
+           --device <rog8|s24u|redmagic9|oneplus12|pixel8>  Phone model spoof profile (default: rog8)\n\
            --input-mode <joystick|manual|external>  Initial input mode (F8 cycles live in-game)\n\
+           --no-hud                    Start with transparent in-game HUD overlay hidden (F10 toggles)\n\
            --keymap <fps|moba|action|PATH>  Keymap profile for Joystick mode (F9 hot-reload)\n\
            --pure-rust                 Force DroidVM's built-in pure-Rust WHPX VMM (with --android)\n\
            --headless                  Run WHPX guest headless (serial console / benchmark mode)\n\
@@ -147,7 +150,9 @@ fn real_main() -> Result<(), String> {
     let mut do_debloat = false;
     let mut do_restore_bloat = false;
     let mut fps_opt: Option<u32> = None;
+    let mut device_profile = android::DeviceProfile::RogPhone8;
     let mut input_mode_opt: Option<keymapper::InputMode> = None;
+    let mut hud_on = true;
     let mut keymap_spec: Option<String> = None;
     let mut width_set = false;
     let mut height_set = false;
@@ -183,6 +188,15 @@ fn real_main() -> Result<(), String> {
                 force_gpu_3d = true;
                 playstore = true;
             }
+            "--device" => {
+                let v = args
+                    .next()
+                    .ok_or("--device requires rog8, s24u, redmagic9, oneplus12, or pixel8")?;
+                device_profile = android::DeviceProfile::parse_str(&v).ok_or(
+                    "invalid --device (expected rog8, s24u, redmagic9, oneplus12, or pixel8)",
+                )?;
+            }
+            "--no-hud" => hud_on = false,
             "--input-mode" => {
                 let v = args
                     .next()
@@ -449,6 +463,8 @@ fn real_main() -> Result<(), String> {
                         gaming,
                         cold_boot,
                         adb_port: cfg.adb_port,
+                        instance_slot: 1,
+                        device_profile,
                     },
                 )?,
                 _ => (
@@ -471,30 +487,42 @@ fn real_main() -> Result<(), String> {
                 keymapper::InputMode::Manual
             });
             let effective_keymap = keymap_spec.unwrap_or_else(|| "fps".to_string());
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to start 3D GPU VMM: {e}"))?;
+            let emu_pid = child.id();
+
             let km_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let km_mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(effective_mode as u8));
+            let km_hud = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(hud_on));
+            let km_reload = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let km_handle = if !headless {
                 let (profile, cfg_path) = keymapper::load_or_create_profile(&effective_keymap)?;
                 println!(
-                    "  Input  : {} | Keymap: {} ({})",
+                    "  Device : {} ({})\n  Input  : {} | Keymap: {} ({})",
+                    device_profile.friendly_name(),
+                    device_profile.model(),
                     effective_mode.label(),
                     profile.name,
                     cfg_path.display()
                 );
-                Some(keymapper::spawn_keymapper(
+                Some(keymapper::spawn_keymapper(keymapper::InputBridgeConfig {
                     profile,
                     cfg_path,
                     console_port,
-                    km_mode.clone(),
-                    km_stop.clone(),
-                ))
+                    emulator_pid: Some(emu_pid),
+                    mode: km_mode.clone(),
+                    hud_enabled: km_hud.clone(),
+                    reload_signal: km_reload.clone(),
+                    stop: km_stop.clone(),
+                }))
             } else {
                 None
             };
 
-            let status = cmd
-                .status()
-                .map_err(|e| format!("Failed to start 3D GPU VMM: {e}"))?;
+            let status = child
+                .wait()
+                .map_err(|e| format!("Failed waiting for 3D GPU VMM: {e}"))?;
             km_stop.store(true, Ordering::Release);
             if let Some(h) = km_handle {
                 let _ = h.join();
@@ -763,7 +791,17 @@ mod tests {
 
         let moba = keymapper::KeymapProfile::preset("moba");
         assert!(!moba.mouse_look.enabled);
-        assert!(moba.taps.iter().any(|t| t.name == "ult"));
+        assert!(moba.taps.iter().any(|t| t.name == "ult" && t.skill_shot));
+        let moba_rt = keymapper::KeymapProfile::parse("moba", &moba.serialize());
+        assert!(moba_rt.taps.iter().any(|t| t.name == "ult" && t.skill_shot));
+
+        // Verify Phone Model Spoofer profiles
+        assert_eq!(
+            android::DeviceProfile::parse_str("rog8"),
+            Some(android::DeviceProfile::RogPhone8)
+        );
+        assert_eq!(android::DeviceProfile::RogPhone8.model(), "ASUS_AI2401_D");
+        assert_eq!(android::DeviceProfile::GalaxyS24Ultra.model(), "SM-S928B");
 
         // Verify dynamic multi-touch slot pool allocates 8 distinct slots (2..=9) without collision.
         let mut pool = keymapper::TapSlotPool::new();

@@ -25,6 +25,109 @@ pub struct DetectedBackend {
     pub path: PathBuf,
 }
 
+/// Selectable flagship phone identity profile for device spoofing & high-FPS game presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceProfile {
+    RogPhone8,
+    GalaxyS24Ultra,
+    RedMagic9Pro,
+    OnePlus12,
+    Pixel8Pro,
+}
+
+impl DeviceProfile {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::RogPhone8 => "rog8",
+            Self::GalaxyS24Ultra => "s24u",
+            Self::RedMagic9Pro => "redmagic9",
+            Self::OnePlus12 => "oneplus12",
+            Self::Pixel8Pro => "pixel8",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rog" | "rog8" | "asus" => Some(Self::RogPhone8),
+            "s24" | "s24u" | "samsung" => Some(Self::GalaxyS24Ultra),
+            "redmagic" | "redmagic9" | "nubia" => Some(Self::RedMagic9Pro),
+            "oneplus" | "oneplus12" | "op12" => Some(Self::OnePlus12),
+            "pixel" | "pixel8" | "google" => Some(Self::Pixel8Pro),
+            _ => None,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::RogPhone8 => "ROG Phone 8",
+            Self::GalaxyS24Ultra => "S24 Ultra",
+            Self::RedMagic9Pro => "RedMagic 9",
+            Self::OnePlus12 => "OnePlus 12",
+            Self::Pixel8Pro => "Pixel 8 Pro",
+        }
+    }
+
+    pub fn manufacturer(self) -> &'static str {
+        match self {
+            Self::RogPhone8 => "asus",
+            Self::GalaxyS24Ultra => "samsung",
+            Self::RedMagic9Pro => "nubia",
+            Self::OnePlus12 => "OnePlus",
+            Self::Pixel8Pro => "Google",
+        }
+    }
+
+    pub fn brand(self) -> &'static str {
+        match self {
+            Self::RogPhone8 => "asus",
+            Self::GalaxyS24Ultra => "samsung",
+            Self::RedMagic9Pro => "nubia",
+            Self::OnePlus12 => "OnePlus",
+            Self::Pixel8Pro => "google",
+        }
+    }
+
+    pub fn model(self) -> &'static str {
+        match self {
+            Self::RogPhone8 => "ASUS_AI2401_D",
+            Self::GalaxyS24Ultra => "SM-S928B",
+            Self::RedMagic9Pro => "NX769J",
+            Self::OnePlus12 => "CPH2581",
+            Self::Pixel8Pro => "Pixel 8 Pro",
+        }
+    }
+
+    pub fn device_code(self) -> &'static str {
+        match self {
+            Self::RogPhone8 => "AI2401",
+            Self::GalaxyS24Ultra => "e3q",
+            Self::RedMagic9Pro => "NX769J",
+            Self::OnePlus12 => "OP594DL1",
+            Self::Pixel8Pro => "husky",
+        }
+    }
+
+    pub fn product_name(self) -> &'static str {
+        match self {
+            Self::RogPhone8 => "WW_AI2401",
+            Self::GalaxyS24Ultra => "e3qxxx",
+            Self::RedMagic9Pro => "NX769J",
+            Self::OnePlus12 => "CPH2581EEA",
+            Self::Pixel8Pro => "husky",
+        }
+    }
+
+    pub fn friendly_name(self) -> &'static str {
+        match self {
+            Self::RogPhone8 => "ROG Phone 8 Pro",
+            Self::GalaxyS24Ultra => "Galaxy S24 Ultra",
+            Self::RedMagic9Pro => "RedMagic 9 Pro",
+            Self::OnePlus12 => "OnePlus 12",
+            Self::Pixel8Pro => "Pixel 8 Pro",
+        }
+    }
+}
+
 pub struct GfxstreamAvdOptions {
     pub api_level: u32,
     pub flavor: ImageFlavor,
@@ -37,6 +140,8 @@ pub struct GfxstreamAvdOptions {
     pub gaming: bool,
     pub cold_boot: bool,
     pub adb_port: u16,
+    pub instance_slot: u32,
+    pub device_profile: DeviceProfile,
 }
 
 /// Detect installed 3D GPU VMM runtime (managed DroidVM `gpu-runtime` preferred,
@@ -82,9 +187,14 @@ pub fn build_gfxstream_avd_command(
     let sdk_root = droidvm_data_dir().join("sdk");
     let avd_home = droidvm_data_dir().join("avd");
     let flavor_tag = opts.flavor.sdk_tag();
-    let avd_name = match opts.flavor {
+    let base_avd = match opts.flavor {
         ImageFlavor::Aosp => format!("droidvm_api{}", opts.api_level),
         ImageFlavor::PlayStore => format!("droidvm_api{}_playstore", opts.api_level),
+    };
+    let avd_name = if opts.instance_slot <= 1 {
+        base_avd
+    } else {
+        format!("{base_avd}_i{}", opts.instance_slot)
     };
     let avd_dir = avd_home.join(format!("{avd_name}.avd"));
     let sysimg_rel = format!("system-images\\android-{}\\{flavor_tag}\\x86_64", opts.api_level);
@@ -171,12 +281,13 @@ pub fn build_gfxstream_avd_command(
     fs::write(&ini_path, ini_body)
         .map_err(|e| format!("Failed to write {}: {e}", ini_path.display()))?;
 
+    let dp = opts.device_profile;
     let cfg_path = avd_dir.join("config.ini");
     let cfg_body = format!(
         "AvdId={avd_name}\n\
          PlayStore.enabled={playstore_enabled}\n\
          abi.type=x86_64\n\
-         avd.ini.displayname=DroidVM Android API {} ({})\n\
+         avd.ini.displayname=Valkyr {} · API {} #{}\n\
          avd.ini.encoding=UTF-8\n\
          disk.dataPartition.size={data_mb}M\n\
          fastboot.forceColdBoot=no\n\
@@ -189,7 +300,8 @@ pub fn build_gfxstream_avd_command(
          hw.cpu.arch=x86_64\n\
          hw.cpu.ncore={}\n\
          hw.dPad=no\n\
-         hw.device.name=pixel_7\n\
+         hw.device.manufacturer={}\n\
+         hw.device.name={}\n\
          hw.gps=yes\n\
          hw.gpu.enabled=yes\n\
          hw.gpu.mode=host\n\
@@ -213,9 +325,12 @@ pub fn build_gfxstream_avd_command(
          tag.display={tag_display}\n\
          tag.id={flavor_tag}\n\
          vm.heapSize=512\n",
+        dp.friendly_name(),
         opts.api_level,
-        opts.flavor.label(),
+        opts.instance_slot.max(1),
         opts.cpus,
+        dp.manufacturer(),
+        dp.device_code(),
         opts.fps.clamp(30, 240),
         opts.ram_mb
     );
@@ -249,6 +364,18 @@ pub fn build_gfxstream_avd_command(
             "Vulkan,GLDirectMem,VulkanQueueSubmitWithCommands",
             "-no-boot-anim",
             "-no-metrics",
+            "-prop",
+            &format!("ro.product.model={}", dp.model()),
+            "-prop",
+            &format!("ro.product.manufacturer={}", dp.manufacturer()),
+            "-prop",
+            &format!("ro.product.brand={}", dp.brand()),
+            "-prop",
+            &format!("ro.product.device={}", dp.device_code()),
+            "-prop",
+            &format!("ro.product.name={}", dp.product_name()),
+            "-prop",
+            &format!("persist.sys.device_name={}", dp.friendly_name()),
         ]);
     if opts.cold_boot {
         cmd.args(["-no-snapshot-load", "-no-snapshot-save"]);

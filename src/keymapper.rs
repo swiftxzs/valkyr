@@ -11,22 +11,23 @@
 
 use crate::adb;
 use crate::images::droidvm_data_dir;
+use crate::overlay::{HudState, spawn_hud_overlay};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextW,
-    HHOOK, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW, SetCursorPos, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW, SetCursorPos,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
     WM_SYSKEYUP,
 };
 
@@ -78,10 +79,14 @@ impl InputMode {
     }
 }
 
-/// Shared lock-free state read by the low-level Win32 keyboard hook callback (<1 µs path).
+/// Shared lock-free state read by the low-level Win32 keyboard & mouse hooks (<1 µs path).
 struct HookShared {
     mode: AtomicU8,
-    focused: AtomicBool,
+    /// Console port (`5554`, `5556`, ...) of the currently focused emulator, or `0` if unfocused.
+    focused_port: AtomicU32,
+    cursor_lock: AtomicBool,
+    lmb_down: AtomicBool,
+    rmb_down: AtomicBool,
     /// Bitmask of Win32 VK codes (0..=255) intercepted in Joystick mode (WASD + profile taps).
     joystick_vks: Mutex<[u64; 4]>,
     /// Queued `(linux_evdev_keycode, is_down)` hardware key transitions for External KB mode.
@@ -93,7 +98,10 @@ static HOOK_SHARED: OnceLock<HookShared> = OnceLock::new();
 fn hook_shared() -> &'static HookShared {
     HOOK_SHARED.get_or_init(|| HookShared {
         mode: AtomicU8::new(InputMode::Joystick as u8),
-        focused: AtomicBool::new(false),
+        focused_port: AtomicU32::new(0),
+        cursor_lock: AtomicBool::new(false),
+        lmb_down: AtomicBool::new(false),
+        rmb_down: AtomicBool::new(false),
         joystick_vks: Mutex::new([0; 4]),
         ext_events: Mutex::new(Vec::new()),
     })
@@ -248,17 +256,22 @@ pub fn vk_to_linux_keycode(vk: u32) -> Option<u16> {
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let shared = hook_shared();
-        if shared.focused.load(Ordering::Relaxed) {
+        if shared.focused_port.load(Ordering::Relaxed) != 0 {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             let vk = kb.vkCode;
             let msg = wparam.0 as u32;
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-            // Always pass through Windows system keys & Valkyr's own F8/F9 controls!
+            // Always pass through Windows system keys & Valkyr's own F8/F9/F10/~ controls!
             let alt_held = (kb.flags.0 & 0x20) != 0;
-            let is_system_combo =
-                vk == 0x5B || vk == 0x5C || vk == 0x77 || vk == 0x78 || (alt_held && (vk == 0x09 || vk == 0x73));
+            let is_system_combo = vk == 0x5B
+                || vk == 0x5C
+                || vk == 0x77 // F8
+                || vk == 0x78 // F9
+                || vk == 0x79 // F10
+                || vk == 0xC0 // ~ Cursor-Lock toggle
+                || (alt_held && (vk == 0x09 || vk == 0x73));
 
             if !is_system_combo && (is_down || is_up) {
                 match InputMode::from_u8(shared.mode.load(Ordering::Relaxed)) {
@@ -289,45 +302,127 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
     unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }
 }
 
-/// Spawn the dedicated Win32 message-pump thread hosting `WH_KEYBOARD_LL`.
-fn spawn_ll_hook_thread(tid_out: Arc<AtomicU32>) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("valkyr-kb-hook".into())
-        .spawn(move || unsafe {
-            let tid = GetCurrentThreadId();
-            tid_out.store(tid, Ordering::Release);
-            let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) else {
-                return;
-            };
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
-            let _ = UnhookWindowsHookEx(hook);
-        })
-        .expect("spawn keyboard hook thread")
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let shared = hook_shared();
+        if shared.focused_port.load(Ordering::Relaxed) != 0
+            && shared.cursor_lock.load(Ordering::Relaxed)
+            && InputMode::from_u8(shared.mode.load(Ordering::Relaxed)) == InputMode::Joystick
+        {
+            match wparam.0 as u32 {
+                WM_LBUTTONDOWN => {
+                    shared.lmb_down.store(true, Ordering::Release);
+                    return LRESULT(1);
+                }
+                WM_LBUTTONUP => {
+                    shared.lmb_down.store(false, Ordering::Release);
+                    return LRESULT(1);
+                }
+                WM_RBUTTONDOWN => {
+                    shared.rmb_down.store(true, Ordering::Release);
+                    return LRESULT(1);
+                }
+                WM_RBUTTONUP => {
+                    shared.rmb_down.store(false, Ordering::Release);
+                    return LRESULT(1);
+                }
+                _ => {}
+            }
+        }
+    }
+    unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }
 }
 
-/// Toggle Android's `show_ime_with_hard_keyboard` setting asynchronously over ADB so
-/// External Keyboard mode hides the on-screen touch keyboard just like a plugged-in USB keyboard.
-fn sync_android_hard_kb_setting(console_port: u16, external_connected: bool) {
-    let Some(adb_exe) = adb::find_adb() else {
-        return;
-    };
-    let serial = format!("emulator-{console_port}");
+/// Reference-counted lifecycle for the single shared `WH_KEYBOARD_LL` + `WH_MOUSE_LL` hook thread
+/// so running multiple Android instances concurrently never installs duplicate hooks.
+struct SharedHookGuard;
+
+struct HookThreadSlot {
+    refs: usize,
+    tid: Arc<AtomicU32>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+static HOOK_THREAD_SLOT: OnceLock<Mutex<HookThreadSlot>> = OnceLock::new();
+
+impl SharedHookGuard {
+    fn acquire() -> Self {
+        let m = HOOK_THREAD_SLOT.get_or_init(|| {
+            Mutex::new(HookThreadSlot {
+                refs: 0,
+                tid: Arc::new(AtomicU32::new(0)),
+                handle: None,
+            })
+        });
+        if let Ok(mut slot) = m.lock() {
+            if slot.refs == 0 {
+                let tid = Arc::new(AtomicU32::new(0));
+                let tid_cl = tid.clone();
+                let handle = std::thread::Builder::new()
+                    .name("valkyr-input-hooks".into())
+                    .spawn(move || unsafe {
+                        let my_tid = GetCurrentThreadId();
+                        tid_cl.store(my_tid, Ordering::Release);
+                        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok();
+                        let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0).ok();
+                        if kb.is_none() && ms.is_none() {
+                            return;
+                        }
+                        let mut msg = MSG::default();
+                        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                        if let Some(h) = kb {
+                            let _ = UnhookWindowsHookEx(h);
+                        }
+                        if let Some(h) = ms {
+                            let _ = UnhookWindowsHookEx(h);
+                        }
+                    })
+                    .ok();
+                slot.tid = tid;
+                slot.handle = handle;
+            }
+            slot.refs += 1;
+        }
+        Self
+    }
+}
+
+impl Drop for SharedHookGuard {
+    fn drop(&mut self) {
+        if let Some(m) = HOOK_THREAD_SLOT.get()
+            && let Ok(mut slot) = m.lock()
+        {
+            slot.refs = slot.refs.saturating_sub(1);
+            if slot.refs == 0 {
+                hook_shared().focused_port.store(0, Ordering::Release);
+                hook_shared().cursor_lock.store(false, Ordering::Release);
+                let tid = slot.tid.load(Ordering::Acquire);
+                if tid != 0 {
+                    unsafe {
+                        let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
+                if let Some(h) = slot.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+    }
+}
+
+/// Toggle Android's `show_ime_with_hard_keyboard` setting after Android finishes booting
+/// so External Keyboard mode hides the on-screen touch keyboard reliably even on cold startup.
+fn sync_android_hard_kb_setting(
+    console_port: u16,
+    stop: Arc<AtomicBool>,
+    external_connected: bool,
+) {
     let val = if external_connected { "0" } else { "1" };
-    std::thread::spawn(move || {
-        let _ = Command::new(&adb_exe)
-            .args([
-                "-s",
-                &serial,
-                "shell",
-                "settings",
-                "put",
-                "secure",
-                "show_ime_with_hard_keyboard",
-                val,
-            ])
-            .output();
-    });
+    adb::run_after_boot(
+        console_port,
+        stop,
+        format!("settings put secure show_ime_with_hard_keyboard {val}"),
+    );
 }
 
 // Linux evdev constants for Emulator Console `event send <type>:<code>:<value>`.
@@ -365,6 +460,8 @@ pub struct TapBinding {
     pub vk: i32,
     pub x: f32,
     pub y: f32,
+    /// When true, holding this key drags the touch finger outward toward the live mouse cursor (MOBA skill-shot).
+    pub skill_shot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -393,14 +490,14 @@ impl KeymapProfile {
                     sensitivity: 1.0,
                 },
                 taps: vec![
-                    TapBinding { name: "attack".into(), vk: 0x20, x: 0.89, y: 0.80 },
-                    TapBinding { name: "skill1".into(), vk: 0x51, x: 0.76, y: 0.84 },
-                    TapBinding { name: "skill2".into(), vk: 0x45, x: 0.81, y: 0.67 },
-                    TapBinding { name: "ult".into(), vk: 0x52, x: 0.90, y: 0.57 },
-                    TapBinding { name: "spell".into(), vk: 0x46, x: 0.68, y: 0.86 },
-                    TapBinding { name: "recall".into(), vk: 0x42, x: 0.54, y: 0.88 },
-                    TapBinding { name: "heal".into(), vk: 0x31, x: 0.61, y: 0.88 },
-                    TapBinding { name: "shop".into(), vk: 0x4D, x: 0.94, y: 0.18 },
+                    TapBinding { name: "attack".into(), vk: 0x20, x: 0.89, y: 0.80, skill_shot: false },
+                    TapBinding { name: "skill1".into(), vk: 0x51, x: 0.76, y: 0.84, skill_shot: true },
+                    TapBinding { name: "skill2".into(), vk: 0x45, x: 0.81, y: 0.67, skill_shot: true },
+                    TapBinding { name: "ult".into(), vk: 0x52, x: 0.90, y: 0.57, skill_shot: true },
+                    TapBinding { name: "spell".into(), vk: 0x46, x: 0.68, y: 0.86, skill_shot: false },
+                    TapBinding { name: "recall".into(), vk: 0x42, x: 0.54, y: 0.88, skill_shot: false },
+                    TapBinding { name: "heal".into(), vk: 0x31, x: 0.61, y: 0.88, skill_shot: false },
+                    TapBinding { name: "shop".into(), vk: 0x4D, x: 0.94, y: 0.18, skill_shot: false },
                 ],
             },
             "action" => Self {
@@ -417,14 +514,14 @@ impl KeymapProfile {
                     sensitivity: 1.15,
                 },
                 taps: vec![
-                    TapBinding { name: "jump".into(), vk: 0x20, x: 0.88, y: 0.60 },
-                    TapBinding { name: "dash".into(), vk: 0x10, x: 0.78, y: 0.82 },
-                    TapBinding { name: "attack".into(), vk: 0x46, x: 0.86, y: 0.78 },
-                    TapBinding { name: "skill".into(), vk: 0x45, x: 0.76, y: 0.66 },
-                    TapBinding { name: "burst".into(), vk: 0x51, x: 0.69, y: 0.76 },
-                    TapBinding { name: "char1".into(), vk: 0x31, x: 0.93, y: 0.25 },
-                    TapBinding { name: "char2".into(), vk: 0x32, x: 0.93, y: 0.36 },
-                    TapBinding { name: "char3".into(), vk: 0x33, x: 0.93, y: 0.47 },
+                    TapBinding { name: "jump".into(), vk: 0x20, x: 0.88, y: 0.60, skill_shot: false },
+                    TapBinding { name: "dash".into(), vk: 0x10, x: 0.78, y: 0.82, skill_shot: false },
+                    TapBinding { name: "attack".into(), vk: 0x46, x: 0.86, y: 0.78, skill_shot: false },
+                    TapBinding { name: "skill".into(), vk: 0x45, x: 0.76, y: 0.66, skill_shot: false },
+                    TapBinding { name: "burst".into(), vk: 0x51, x: 0.69, y: 0.76, skill_shot: false },
+                    TapBinding { name: "char1".into(), vk: 0x31, x: 0.93, y: 0.25, skill_shot: false },
+                    TapBinding { name: "char2".into(), vk: 0x32, x: 0.93, y: 0.36, skill_shot: false },
+                    TapBinding { name: "char3".into(), vk: 0x33, x: 0.93, y: 0.47, skill_shot: false },
                 ],
             },
             _ => Self {
@@ -441,16 +538,16 @@ impl KeymapProfile {
                     sensitivity: 1.25,
                 },
                 taps: vec![
-                    TapBinding { name: "jump".into(), vk: 0x20, x: 0.93, y: 0.62 },
-                    TapBinding { name: "crouch".into(), vk: 0x43, x: 0.86, y: 0.84 },
-                    TapBinding { name: "reload".into(), vk: 0x52, x: 0.78, y: 0.82 },
-                    TapBinding { name: "interact".into(), vk: 0x46, x: 0.72, y: 0.56 },
-                    TapBinding { name: "aim".into(), vk: 0x51, x: 0.92, y: 0.44 },
-                    TapBinding { name: "fire".into(), vk: 0x45, x: 0.85, y: 0.70 },
-                    TapBinding { name: "weapon1".into(), vk: 0x31, x: 0.44, y: 0.88 },
-                    TapBinding { name: "weapon2".into(), vk: 0x32, x: 0.56, y: 0.88 },
-                    TapBinding { name: "bag".into(), vk: 0x09, x: 0.08, y: 0.86 },
-                    TapBinding { name: "map".into(), vk: 0x4D, x: 0.91, y: 0.14 },
+                    TapBinding { name: "jump".into(), vk: 0x20, x: 0.93, y: 0.62, skill_shot: false },
+                    TapBinding { name: "crouch".into(), vk: 0x43, x: 0.86, y: 0.84, skill_shot: false },
+                    TapBinding { name: "reload".into(), vk: 0x52, x: 0.78, y: 0.82, skill_shot: false },
+                    TapBinding { name: "interact".into(), vk: 0x46, x: 0.72, y: 0.56, skill_shot: false },
+                    TapBinding { name: "aim".into(), vk: 0x51, x: 0.92, y: 0.44, skill_shot: false },
+                    TapBinding { name: "fire".into(), vk: 0x45, x: 0.85, y: 0.70, skill_shot: false },
+                    TapBinding { name: "weapon1".into(), vk: 0x31, x: 0.44, y: 0.88, skill_shot: false },
+                    TapBinding { name: "weapon2".into(), vk: 0x32, x: 0.56, y: 0.88, skill_shot: false },
+                    TapBinding { name: "bag".into(), vk: 0x09, x: 0.08, y: 0.86, skill_shot: false },
+                    TapBinding { name: "map".into(), vk: 0x4D, x: 0.91, y: 0.14, skill_shot: false },
                 ],
             },
         }
@@ -458,9 +555,9 @@ impl KeymapProfile {
 
     pub fn serialize(&self) -> String {
         let mut s = format!(
-            "# DroidVM Gaming Keymap Profile ({})\n\
+            "# Valkyr Gaming Keymap Profile ({})\n\
              # Coordinates are normalized [0.0 .. 1.0] so profiles work at any resolution.\n\
-             # F8 = pause/resume keymapper | F9 = hot-reload this file | Right-Click = FPS mouse-look.\n\
+             # F8 = cycle mode | F9 = hot-reload | ~ = FPS cursor-lock | F10 = toggle HUD.\n\
              joystick={:.3},{:.3},{:.3}\n\
              mouselook={},{:.3},{:.3},{:.2}\n",
             self.name,
@@ -474,7 +571,8 @@ impl KeymapProfile {
         );
         for t in &self.taps {
             if let Some(kname) = vk_to_name(t.vk) {
-                s.push_str(&format!("tap.{}={},{:.3},{:.3}\n", t.name, kname, t.x, t.y));
+                let prefix = if t.skill_shot { "skill" } else { "tap" };
+                s.push_str(&format!("{prefix}.{}={},{:.3},{:.3}\n", t.name, kname, t.x, t.y));
             }
         }
         s
@@ -515,7 +613,11 @@ impl KeymapProfile {
                         sensitivity: sens.clamp(0.2, 5.0),
                     };
                 }
-            } else if let Some(tname) = k.strip_prefix("tap.") {
+            } else if let Some((tname, skill_shot)) = k
+                .strip_prefix("skill.")
+                .map(|n| (n, true))
+                .or_else(|| k.strip_prefix("tap.").map(|n| (n, false)))
+            {
                 let parts: Vec<&str> = v.split(',').map(str::trim).collect();
                 if parts.len() == 3
                     && let (Some(vk), Ok(x), Ok(y)) = (
@@ -529,6 +631,7 @@ impl KeymapProfile {
                         vk,
                         x: x.clamp(0.01, 0.99),
                         y: y.clamp(0.01, 0.99),
+                        skill_shot,
                     });
                 }
             }
@@ -618,34 +721,46 @@ fn is_key_down(vk: i32) -> bool {
 }
 
 struct FocusInfo {
+    rect: RECT,
     cx: i32,
     cy: i32,
     landscape: bool,
 }
 
-/// Detect whether an Android Emulator / DroidVM window is currently focused,
-/// returning its screen center and live orientation (`width > height`).
-fn focused_emulator_info() -> Option<FocusInfo> {
+/// Detect whether the target Android Emulator window is currently focused.
+/// Strictly excludes our own Valkyr Launcher PID and browser windows so typing
+/// in the Launcher or GitHub is NEVER hijacked!
+fn focused_emulator_info(console_port: u16, expected_pid: Option<u32>) -> Option<FocusInfo> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
+        return None;
+    }
+    let mut fg_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut fg_pid));
+    }
+    if fg_pid == std::process::id() {
         return None;
     }
     let mut title = [0u16; 256];
     let len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
     let s = String::from_utf16_lossy(&title[..len]);
-    if !s.contains("Android Emulator")
-        && !s.contains("DroidVM")
-        && !s.contains("droidvm")
-        && !s.contains("Valkyr")
-        && !s.contains("valkyr")
-    {
+
+    let port_suffix = format!(":{console_port}");
+    let is_match = if let Some(pid) = expected_pid {
+        fg_pid == pid || (s.contains("Android Emulator") && s.contains(&port_suffix))
+    } else {
+        s.contains("Android Emulator") && (s.contains(&port_suffix) || console_port == 5554)
+    };
+    if !is_match {
         return None;
     }
-    let mut rc = windows::Win32::Foundation::RECT::default();
+    let mut rc = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
         Some(FocusInfo {
+            rect: rc,
             cx: (rc.left + rc.right) / 2,
             cy: (rc.top + rc.bottom) / 2,
             landscape: w > h,
@@ -673,7 +788,8 @@ impl TapSlotPool {
         if let Some(&s) = self.tap_to_slot.get(&tap_idx) {
             return Some(s);
         }
-        for slot in 2u8..=9 {
+        // Slots 0=WASD, 1=Look, 2..=7=Hotkeys/Skill-Shots, 8=LMB Fire, 9=RMB Aim.
+        for slot in 2u8..=7 {
             if (self.used_mask & (1u16 << slot)) == 0 {
                 self.used_mask |= 1u16 << slot;
                 self.tap_to_slot.insert(tap_idx, slot);
@@ -681,6 +797,10 @@ impl TapSlotPool {
             }
         }
         None
+    }
+
+    pub fn get(&self, tap_idx: usize) -> Option<u8> {
+        self.tap_to_slot.get(&tap_idx).copied()
     }
 
     pub fn release(&mut self, tap_idx: usize) -> Option<u8> {
@@ -836,18 +956,23 @@ impl ConsoleTouchClient {
     }
 }
 
-/// Spawn the background 125 Hz input bridge & External Keyboard Connector thread
-/// targeting `console_port`, synchronized live with `mode` (`Joystick` / `Manual` / `External`).
-pub fn spawn_keymapper(
-    profile: KeymapProfile,
-    cfg_path: PathBuf,
-    console_port: u16,
-    mode: Arc<AtomicU8>,
-    stop: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
+pub struct InputBridgeConfig {
+    pub profile: KeymapProfile,
+    pub cfg_path: PathBuf,
+    pub console_port: u16,
+    pub emulator_pid: Option<u32>,
+    pub mode: Arc<AtomicU8>,
+    pub hud_enabled: Arc<AtomicBool>,
+    pub reload_signal: Arc<AtomicBool>,
+    pub stop: Arc<AtomicBool>,
+}
+
+/// Spawn the background 125 Hz input bridge, FPS cursor-lock, MOBA skill-shot aimer,
+/// External Keyboard Connector, and transparent in-game HUD overlay for one Android instance.
+pub fn spawn_keymapper(cfg: InputBridgeConfig) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
-        .name("valkyr-input-bridge".into())
-        .spawn(move || run_keymapper_loop(profile, cfg_path, console_port, mode, stop))
+        .name(format!("valkyr-input-{}", cfg.console_port))
+        .spawn(move || run_keymapper_loop(cfg))
         .expect("spawn input bridge thread")
 }
 
@@ -855,6 +980,8 @@ fn release_all(
     client: &mut ConsoleTouchClient,
     joy_active: &mut bool,
     look_active: &mut bool,
+    lmb_fire_slot: &mut Option<u8>,
+    rmb_aim_slot: &mut Option<u8>,
     taps: &mut TapSlotPool,
     held_hw_keys: &mut HashSet<u16>,
 ) {
@@ -866,6 +993,12 @@ fn release_all(
         let _ = client.finger_up(1);
         *look_active = false;
     }
+    if let Some(s) = lmb_fire_slot.take() {
+        let _ = client.finger_up(s);
+    }
+    if let Some(s) = rmb_aim_slot.take() {
+        let _ = client.finger_up(s);
+    }
     for slot in taps.release_all() {
         let _ = client.finger_up(slot);
     }
@@ -874,13 +1007,25 @@ fn release_all(
     }
 }
 
-fn run_keymapper_loop(
-    mut profile: KeymapProfile,
-    cfg_path: PathBuf,
-    console_port: u16,
-    shared_mode: Arc<AtomicU8>,
-    stop: Arc<AtomicBool>,
-) {
+fn find_button_pos(profile: &KeymapProfile, name: &str, fallback: (f32, f32)) -> (f32, f32) {
+    profile
+        .taps
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(name))
+        .map(|t| (t.x, t.y))
+        .unwrap_or(fallback)
+}
+
+fn run_keymapper_loop(cfg: InputBridgeConfig) {
+    let mut profile = cfg.profile;
+    let cfg_path = cfg.cfg_path;
+    let console_port = cfg.console_port;
+    let emulator_pid = cfg.emulator_pid;
+    let shared_mode = cfg.mode;
+    let hud_enabled = cfg.hud_enabled;
+    let reload_signal = cfg.reload_signal;
+    let stop = cfg.stop;
+
     let mut client = None;
     while !stop.load(Ordering::Acquire) {
         if let Some(c) = ConsoleTouchClient::connect(console_port) {
@@ -896,106 +1041,255 @@ fn run_keymapper_loop(
     let init_mode = InputMode::from_u8(shared_mode.load(Ordering::Acquire));
     update_joystick_vk_mask(&profile);
     hook_shared().mode.store(init_mode as u8, Ordering::Release);
-    sync_android_hard_kb_setting(console_port, init_mode == InputMode::External);
+    sync_android_hard_kb_setting(console_port, stop.clone(), init_mode == InputMode::External);
 
-    let hook_tid = Arc::new(AtomicU32::new(0));
-    let hook_thread = spawn_ll_hook_thread(hook_tid.clone());
+    let _hook_guard = SharedHookGuard::acquire();
+    let hud_state = Arc::new(Mutex::new(HudState::hidden(profile.clone())));
+    let hud_thread = spawn_hud_overlay(hud_state.clone(), stop.clone());
 
     println!(
-        "[input-bridge] Active '{}' on console {} | mode={} | F8 cycle (Joystick/External/Manual) | F9 hot-reload",
+        "[input-bridge] Active '{}' on console {} | mode={} | F8 mode | ~ aim-lock | F9 reload | F10 HUD",
         profile.name,
         console_port,
         init_mode.label()
     );
 
     let mut active_mode = init_mode;
+    let mut cursor_lock = false;
     let mut prev_f8 = false;
     let mut prev_f9 = false;
+    let mut prev_f10 = false;
+    let mut prev_tilde = false;
 
     let mut joy_active = false;
     let mut last_joy_pos = (profile.joystick.cx, profile.joystick.cy);
     let mut look_active = false;
     let mut look_pos = (profile.mouse_look.cx, profile.mouse_look.cy);
+    let mut lmb_fire_slot: Option<u8> = None;
+    let mut rmb_aim_slot: Option<u8> = None;
     let mut tap_slots = TapSlotPool::new();
     let mut held_hw_keys: HashSet<u16> = HashSet::new();
+    let mut last_hud_rect = RECT::default();
+    let mut hud_ver: u64 = 1;
 
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(8)); // ~125 Hz poll
 
-        // 1. Check if the Valkyr Launcher UI changed input mode live.
+        let focus_opt = focused_emulator_info(console_port, emulator_pid);
+        let is_focused = focus_opt.is_some();
+
+        // Update shared focused port without clobbering another active instance!
+        if is_focused {
+            hook_shared()
+                .focused_port
+                .store(console_port as u32, Ordering::Relaxed);
+            hook_shared().mode.store(active_mode as u8, Ordering::Relaxed);
+            hook_shared()
+                .cursor_lock
+                .store(cursor_lock, Ordering::Relaxed);
+        } else {
+            let _ = hook_shared().focused_port.compare_exchange(
+                console_port as u32,
+                0,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+
+        // 1. Live mode switch from Valkyr Launcher UI
         let requested_mode = InputMode::from_u8(shared_mode.load(Ordering::Acquire));
         if requested_mode != active_mode {
+            cursor_lock = false;
+            hook_shared().cursor_lock.store(false, Ordering::Release);
             release_all(
                 &mut client,
                 &mut joy_active,
                 &mut look_active,
+                &mut lmb_fire_slot,
+                &mut rmb_aim_slot,
                 &mut tap_slots,
                 &mut held_hw_keys,
             );
             active_mode = requested_mode;
             hook_shared().mode.store(active_mode as u8, Ordering::Release);
-            sync_android_hard_kb_setting(console_port, active_mode == InputMode::External);
-            println!("[input-bridge] Mode -> {}", active_mode.label());
+            sync_android_hard_kb_setting(console_port, stop.clone(), active_mode == InputMode::External);
+            hud_ver += 1;
+            println!("[input-bridge:{console_port}] Mode -> {}", active_mode.label());
         }
 
-        // 2. F8 (0x77) cycles input mode live: Joystick -> External -> Manual -> Joystick.
-        let f8 = is_key_down(0x77);
-        if f8 && !prev_f8 {
+        // 2. Instant hot-reload triggered by clicking "Save Profile" in Keymap Studio!
+        if reload_signal.swap(false, Ordering::AcqRel) {
             release_all(
                 &mut client,
                 &mut joy_active,
                 &mut look_active,
-                &mut tap_slots,
-                &mut held_hw_keys,
-            );
-            active_mode = active_mode.next();
-            shared_mode.store(active_mode as u8, Ordering::Release);
-            hook_shared().mode.store(active_mode as u8, Ordering::Release);
-            sync_android_hard_kb_setting(console_port, active_mode == InputMode::External);
-            println!("[input-bridge] F8 -> Mode: {}", active_mode.label());
-        }
-        prev_f8 = f8;
-
-        // 3. F9 (0x78) hot-reloads the `.cfg` keymap file live without restarting Android.
-        let f9 = is_key_down(0x78);
-        if f9 && !prev_f9 {
-            release_all(
-                &mut client,
-                &mut joy_active,
-                &mut look_active,
+                &mut lmb_fire_slot,
+                &mut rmb_aim_slot,
                 &mut tap_slots,
                 &mut held_hw_keys,
             );
             if let Ok(txt) = fs::read_to_string(&cfg_path) {
                 profile = KeymapProfile::parse(&profile.name, &txt);
                 update_joystick_vk_mask(&profile);
+                hud_ver += 1;
                 println!(
-                    "[input-bridge] Hot-reloaded '{}' ({} hotkeys) from {}",
+                    "[input-bridge:{console_port}] Live-reloaded '{}' ({} buttons) from Keymap Studio",
                     profile.name,
-                    profile.taps.len(),
-                    cfg_path.display()
+                    profile.taps.len()
                 );
             }
         }
-        prev_f9 = f9;
 
-        let focus_opt = focused_emulator_info();
-        hook_shared()
-            .focused
-            .store(focus_opt.is_some(), Ordering::Relaxed);
+        // Only process hotkeys when THIS emulator instance is focused!
+        if is_focused {
+            // F8 (0x77): cycle Joystick -> External KB -> Manual
+            let f8 = is_key_down(0x77);
+            if f8 && !prev_f8 {
+                cursor_lock = false;
+                hook_shared().cursor_lock.store(false, Ordering::Release);
+                release_all(
+                    &mut client,
+                    &mut joy_active,
+                    &mut look_active,
+                    &mut lmb_fire_slot,
+                    &mut rmb_aim_slot,
+                    &mut tap_slots,
+                    &mut held_hw_keys,
+                );
+                active_mode = active_mode.next();
+                shared_mode.store(active_mode as u8, Ordering::Release);
+                hook_shared().mode.store(active_mode as u8, Ordering::Release);
+                sync_android_hard_kb_setting(
+                    console_port,
+                    stop.clone(),
+                    active_mode == InputMode::External,
+                );
+                hud_ver += 1;
+                println!("[input-bridge:{console_port}] F8 -> Mode: {}", active_mode.label());
+            }
+            prev_f8 = f8;
+
+            // F9 (0x78): hot-reload `.cfg` file from disk
+            let f9 = is_key_down(0x78);
+            if f9 && !prev_f9 {
+                release_all(
+                    &mut client,
+                    &mut joy_active,
+                    &mut look_active,
+                    &mut lmb_fire_slot,
+                    &mut rmb_aim_slot,
+                    &mut tap_slots,
+                    &mut held_hw_keys,
+                );
+                if let Ok(txt) = fs::read_to_string(&cfg_path) {
+                    profile = KeymapProfile::parse(&profile.name, &txt);
+                    update_joystick_vk_mask(&profile);
+                    hud_ver += 1;
+                    println!(
+                        "[input-bridge:{console_port}] F9 hot-reloaded '{}' ({} buttons)",
+                        profile.name,
+                        profile.taps.len()
+                    );
+                }
+            }
+            prev_f9 = f9;
+
+            // F10 (0x79): toggle transparent click-through in-game HUD overlay
+            let f10 = is_key_down(0x79);
+            if f10 && !prev_f10 {
+                let next = !hud_enabled.load(Ordering::Acquire);
+                hud_enabled.store(next, Ordering::Release);
+                hud_ver += 1;
+                println!(
+                    "[input-bridge:{console_port}] F10 -> HUD Overlay {}",
+                    if next { "ON" } else { "OFF" }
+                );
+            }
+            prev_f10 = f10;
+
+            // `~` (0xC0): toggle true FPS Cursor-Lock + Left-Click Fire in Joystick mode!
+            let tilde = is_key_down(0xC0);
+            if tilde && !prev_tilde && active_mode == InputMode::Joystick && profile.mouse_look.enabled {
+                cursor_lock = !cursor_lock;
+                hook_shared().cursor_lock.store(cursor_lock, Ordering::Release);
+                hook_shared().lmb_down.store(false, Ordering::Release);
+                hook_shared().rmb_down.store(false, Ordering::Release);
+                if !cursor_lock {
+                    if look_active {
+                        let _ = client.finger_up(1);
+                        look_active = false;
+                    }
+                    if let Some(s) = lmb_fire_slot.take() {
+                        let _ = client.finger_up(s);
+                    }
+                    if let Some(s) = rmb_aim_slot.take() {
+                        let _ = client.finger_up(s);
+                    }
+                }
+                hud_ver += 1;
+                println!(
+                    "[input-bridge:{console_port}] ~ -> FPS Cursor-Lock {}",
+                    if cursor_lock { "ON (LMB=Fire, RMB=Aim)" } else { "OFF" }
+                );
+            }
+            prev_tilde = tilde;
+
+            // Escape releases FPS cursor-lock immediately for menus/looting
+            if cursor_lock && is_key_down(0x1B) {
+                cursor_lock = false;
+                hook_shared().cursor_lock.store(false, Ordering::Release);
+                if look_active {
+                    let _ = client.finger_up(1);
+                    look_active = false;
+                }
+                if let Some(s) = lmb_fire_slot.take() {
+                    let _ = client.finger_up(s);
+                }
+                if let Some(s) = rmb_aim_slot.take() {
+                    let _ = client.finger_up(s);
+                }
+                hud_ver += 1;
+            }
+        }
+
+        // Sync transparent HUD overlay state
+        let show_hud = is_focused && hud_enabled.load(Ordering::Acquire);
+        if let Some(ref f) = focus_opt
+            && (f.rect.left != last_hud_rect.left
+                || f.rect.top != last_hud_rect.top
+                || f.rect.right != last_hud_rect.right
+                || f.rect.bottom != last_hud_rect.bottom)
+        {
+            last_hud_rect = f.rect;
+            hud_ver += 1;
+        }
+        if let Ok(mut hs) = hud_state.lock()
+            && (hs.visible != show_hud || hs.version != hud_ver)
+        {
+            hs.visible = show_hud;
+            if let Some(ref f) = focus_opt {
+                hs.target_rect = f.rect;
+            }
+            hs.mode = active_mode;
+            hs.cursor_lock = cursor_lock;
+            hs.profile = profile.clone();
+            hs.version = hud_ver;
+        }
 
         let Some(focus) = focus_opt else {
-            // Release ALL virtual fingers & held external hardware keys when unfocused.
+            if cursor_lock {
+                cursor_lock = false;
+                hook_shared().cursor_lock.store(false, Ordering::Release);
+            }
             release_all(
                 &mut client,
                 &mut joy_active,
                 &mut look_active,
+                &mut lmb_fire_slot,
+                &mut rmb_aim_slot,
                 &mut tap_slots,
                 &mut held_hw_keys,
             );
-            if let Ok(mut q) = hook_shared().ext_events.lock() {
-                q.clear();
-            }
             continue;
         };
 
@@ -1008,8 +1302,6 @@ fn run_keymapper_loop(
                 continue;
             }
             InputMode::External => {
-                // Drain raw hardware key transitions captured by WH_KEYBOARD_LL and inject
-                // true Linux kernel EV_KEY events into Android's external keyboard device!
                 let pending: Vec<(u16, bool)> = hook_shared()
                     .ext_events
                     .lock()
@@ -1026,10 +1318,13 @@ fn run_keymapper_loop(
                             &mut client,
                             &mut joy_active,
                             &mut look_active,
+                            &mut lmb_fire_slot,
+                            &mut rmb_aim_slot,
                             &mut tap_slots,
                             &mut held_hw_keys,
                         );
-                        stop_hook_thread(&hook_tid, hook_thread);
+                        stop.store(true, Ordering::Release);
+                        let _ = hud_thread.join();
                         return;
                     }
                 }
@@ -1073,10 +1368,10 @@ fn run_keymapper_loop(
             joy_active = false;
         }
 
-        // --- Joystick Mode: 2. Right-Click FPS Mouse-Look / Camera Pan (Slot 1) ---
+        // --- Joystick Mode: 2. FPS Mouse-Look (Continuous when Cursor-Lock ON, or RMB-Hold when OFF) ---
         if profile.mouse_look.enabled {
-            let rmb = is_key_down(0x02);
-            if rmb {
+            let pan_active = cursor_lock || is_key_down(0x02);
+            if pan_active {
                 let mut pt = POINT::default();
                 if unsafe { GetCursorPos(&mut pt) }.is_ok() {
                     if !look_active {
@@ -1110,9 +1405,37 @@ fn run_keymapper_loop(
                 let _ = client.finger_up(1);
                 look_active = false;
             }
+
+            // When FPS Cursor-Lock is ON: Left-Click = Fire (slot 8), Right-Click = Aim (slot 9)!
+            if cursor_lock {
+                let fire_down = hook_shared().lmb_down.load(Ordering::Acquire);
+                if fire_down && lmb_fire_slot.is_none() {
+                    let (fx, fy) = find_button_pos(&profile, "fire", (0.85, 0.70));
+                    if client.finger_down(8, fx, fy, focus.landscape) {
+                        lmb_fire_slot = Some(8);
+                    }
+                } else if !fire_down && let Some(s) = lmb_fire_slot.take() {
+                    let _ = client.finger_up(s);
+                }
+
+                let aim_down = hook_shared().rmb_down.load(Ordering::Acquire);
+                if aim_down && rmb_aim_slot.is_none() {
+                    let (ax, ay) = find_button_pos(&profile, "aim", (0.92, 0.44));
+                    if client.finger_down(9, ax, ay, focus.landscape) {
+                        rmb_aim_slot = Some(9);
+                    }
+                } else if !aim_down && let Some(s) = rmb_aim_slot.take() {
+                    let _ = client.finger_up(s);
+                }
+            }
         }
 
-        // --- Joystick Mode: 3. Instant Tap / Hold Hotkeys (Dynamic Slots 2..=9) ---
+        // --- Joystick Mode: 3. Instant Hotkeys + MOBA Directional Skill-Shot Aiming ---
+        let cursor_pt = {
+            let mut pt = POINT::default();
+            unsafe { GetCursorPos(&mut pt) }.ok().map(|()| pt)
+        };
+
         for (idx, tap) in profile.taps.iter().enumerate() {
             let down = is_key_down(tap.vk);
             let active = tap_slots.is_active(idx);
@@ -1124,11 +1447,26 @@ fn run_keymapper_loop(
                         &mut client,
                         &mut joy_active,
                         &mut look_active,
+                        &mut lmb_fire_slot,
+                        &mut rmb_aim_slot,
                         &mut tap_slots,
                         &mut held_hw_keys,
                     );
-                    stop_hook_thread(&hook_tid, hook_thread);
+                    let _ = hud_thread.join();
                     return;
+                }
+            } else if down && active && tap.skill_shot {
+                // MOBA Smart Skill-Shot: drag skill pad outward in live cursor direction!
+                if let (Some(slot), Some(pt)) = (tap_slots.get(idx), cursor_pt) {
+                    let vx = (pt.x - focus.cx) as f32;
+                    let vy = (pt.y - focus.cy) as f32;
+                    let dist = (vx * vx + vy * vy).sqrt();
+                    if dist > 12.0 {
+                        let reach = (dist / 220.0).clamp(0.25, 1.0) * 0.085;
+                        let sx = (tap.x + (vx / dist) * reach).clamp(0.02, 0.98);
+                        let sy = (tap.y + (vy / dist) * reach).clamp(0.02, 0.98);
+                        let _ = client.finger_move(slot, sx, sy, focus.landscape);
+                    }
                 }
             } else if !down
                 && active
@@ -1143,19 +1481,10 @@ fn run_keymapper_loop(
         &mut client,
         &mut joy_active,
         &mut look_active,
+        &mut lmb_fire_slot,
+        &mut rmb_aim_slot,
         &mut tap_slots,
         &mut held_hw_keys,
     );
-    stop_hook_thread(&hook_tid, hook_thread);
-}
-
-fn stop_hook_thread(tid_arc: &AtomicU32, handle: std::thread::JoinHandle<()>) {
-    hook_shared().focused.store(false, Ordering::Release);
-    let tid = tid_arc.load(Ordering::Acquire);
-    if tid != 0 {
-        unsafe {
-            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-    }
-    let _ = handle.join();
+    let _ = hud_thread.join();
 }

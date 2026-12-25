@@ -37,9 +37,9 @@
 
 | Area | Key Capabilities | Highlights |
 | --- | --- | --- |
-| **Android Instances & Switcher** | Switch between **Android 12L, 13, 14, 15, and 16** across **Google Play + ARM64** (`libndk_translation`) and clean zero-GMS **AOSP** images with live download progress bars directly from Google's official repository. | `Android 12L–16` · `ARM64 Games` |
-| **Performance & 1-Click Debloat** | Tune `2–8` vCPUs, `2–8 GB` RAM, `720p / 900p / 1080p`, **60 / 120 FPS**, Landscape/Portrait, and **Quick-Boot Snapshots (~4s restart)**. Built-in **1-Click Gaming Debloat** disables ~30 non-essential Google/phone bloat packages & sets `0x` animations while keeping Play Store & ARM64 intact (reversible anytime). | `120 FPS Vulkan` · `Reversible Debloat` |
-| **3-Mode Input & External KB** | Switch live (`F8` in-game or 1-click in Launcher) between **`Joystick`** (125 Hz 10-finger WASD + RMB FPS mouse-look + drag-and-drop Keymap Studio), **`External KB`** (connects your laptop keyboard directly as a physical USB/Bluetooth hardware keyboard via raw Linux `EV_KEY` scancodes with N-key rollover & auto-hides the soft IME for Minecraft/Roblox/Terraria/Termux), and **`Manual`** (direct touch & soft keyboard). | `Joystick / Manual / External KB` · `F8 Live Cycle` |
+| **Android Instances & Multi-Instance** | Switch between **Android 12L, 13, 14, 15, and 16** across **Google Play + ARM64** (`libndk_translation`) and clean **AOSP** images with live download progress bars. Run **multiple Android windows simultaneously** on auto-assigned ports (`5554`, `5556`, ...), drag-and-drop `.apk` files straight onto the window to install, and persist all settings automatically in `settings.cfg`. | `Multi-Instance` · `APK Drag-Drop` |
+| **Phone Spoofer, Performance & Debloat** | Spoof flagship gaming phone profiles (**ASUS ROG Phone 8 Pro**, **Samsung Galaxy S24 Ultra**, **RedMagic 9 Pro**, **OnePlus 12**, **Google Pixel 8 Pro**), tune `2–8` vCPUs, `2–8 GB` RAM, `720p–1080p`, **60 / 120 FPS**, and **Quick-Boot (~4s)**. Built-in **1-Click Gaming Debloat** disables ~30 non-essential Google/phone bloat packages & sets `0x` animations (reversible anytime). | `Phone Model Spoofer` · `120 FPS Vulkan` |
+| **3-Mode Input, FPS Lock, MOBA Aim & HUD** | Switch live (`F8` or 1-click) between **`Joystick`**, **`External KB`** (physical USB/BT hardware keyboard via Linux `EV_KEY` + soft-IME hide), and **`Manual`**. Includes **True FPS Cursor-Lock + Left-Click Fire (`~`)**, **MOBA Directional Skill-Shot Aiming**, a **transparent click-through in-game HUD overlay (`F10`)**, and a full **Keymap Studio** (drag, add, click-to-rebind, delete, instant live save). | `FPS Cursor-Lock` · `Click-Through HUD` |
 | **Built-in Pure-Rust WHPX VMM** | Zero-driver hardware virtualization via `WinHvPlatform.dll` + `WinHvEmulation.dll`, 4-vCPU SMP with in-kernel `XApic`, full `VirtIO-PCI Modern` device bus, `VirtioVsock` host TCP `127.0.0.1:5555` ↔ guest `adbd` bridge, and a Win32 + Direct3D 11 DXGI Flip-Model presenter. | `Zero Drivers` · `1,690 Guest FPS` |
 
 ## Screenshots
@@ -107,8 +107,8 @@ cargo build --release
 .\valkyr.exe --debloat
 .\valkyr.exe --restore-bloat
 
-# Launch in External Hardware Keyboard mode (for Minecraft, Roblox, Terraria, Termux):
-.\valkyr.exe --android 34 --gaming --input-mode external
+# Launch with Phone Model Spoofer + External Hardware Keyboard mode:
+.\valkyr.exe --android 34 --gaming --device rog8 --input-mode external
 
 # Cold boot (skip snapshot) or pick keymap preset (fps | moba | action | custom .cfg path)
 .\valkyr.exe --android 34 --gaming --cold-boot --keymap moba
@@ -130,7 +130,9 @@ cargo build --release
 | `Hold Right-Click + Move` | 360° FPS camera look with auto-recenter (finger slot 1) |
 | `Space`, `Q`, `E`, `R`, `F`, `C`, `1`–`3`, `Tab`, `M` | Dynamic slot-pooled multi-touch hotkeys (slots 2–9) |
 | `F8` | Live cycle input mode: **Joystick → External KB → Manual** (releases all active fingers/keys) |
-| `F9` | Hot-reload `.cfg` profile live without restarting Android |
+| `~` (Backtick) | Toggle **True FPS Cursor-Lock** (continuous mouse aim + **Left-Click = Fire**, **Right-Click = Aim**, `Esc` unlocks) |
+| `F9` | Hot-reload `.cfg` profile live without restarting Android *(Save Profile also reloads live automatically)* |
+| `F10` | Toggle transparent click-through **In-Game HUD Overlay** |
 
 </details>
 
@@ -142,7 +144,8 @@ cargo build --release
 | File | Responsibility |
 | --- | --- |
 | `src/launcher.rs` | Native Rust `egui`/`eframe` studio UI, Android 12L–16 & Play Store/AOSP switcher, download progress, direct-manipulation Keymap Studio, APK installer |
-| `src/keymapper.rs` | 125 Hz 10-finger multi-touch evdev injector over Emulator Console TCP (single-line batched packets + non-blocking RX drain), `TapSlotPool`, dynamic orientation detection, `F8` pause & `F9` hot-reload |
+| `src/overlay.rs` | Transparent click-through Win32 `WS_EX_LAYERED \| WS_EX_TRANSPARENT` per-pixel alpha in-game HUD (`F10` toggle) |
+| `src/keymapper.rs` | 125 Hz 10-finger multi-touch + FPS Cursor-Lock (`~`, LMB Fire, RMB Aim) + MOBA directional skill-shot aiming + External Keyboard Connector (`EV_KEY`) + PID-isolated focus |
 | `src/adb.rs` | ADB discovery, APK installer, and batched 1-click Gaming Debloat & reversible Restore engine |
 | `src/images.rs`, `src/android.rs` | Zero-dependency WinHTTP client for official Android 12–16 system images & WHPX `gfxstream` Vulkan runtime, AVD provisioning, Quick-Boot & VSync config |
 | `src/whpx.rs` | `WinHvPlatform.dll` partition/vCPU lifecycle, 16-byte aligned register/exit buffers, in-kernel `XApic`, `WinHvEmulation.dll` RAII wrapper |

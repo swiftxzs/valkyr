@@ -10,14 +10,15 @@
 //! - Direct-manipulation Keymap Studio (drag WASD, RMB Look, and every hotkey directly on canvas)
 
 use crate::adb;
-use crate::android::{ExternalVmm, GfxstreamAvdOptions, detect_external_vmm};
+use crate::android::{DeviceProfile, ExternalVmm, GfxstreamAvdOptions, detect_external_vmm};
 use crate::gfxstream::{HostGpuCapabilities, probe_host_gpu};
 use crate::images::{
-    ImageFlavor, download_and_extract_with_progress, find_installed_gpu_runtime,
+    ImageFlavor, download_and_extract_with_progress, droidvm_data_dir, find_installed_gpu_runtime,
     find_installed_image_flavor, install_gpu_runtime_with_progress,
 };
 use crate::keymapper::{
-    InputMode, KeymapProfile, load_or_create_profile, save_profile, spawn_keymapper, vk_to_name,
+    InputBridgeConfig, InputMode, KeymapProfile, TapBinding, load_or_create_profile, name_to_vk,
+    save_profile, spawn_keymapper, vk_to_name,
 };
 use crate::whpx;
 use eframe::egui::{
@@ -204,11 +205,14 @@ struct DownloadState {
 }
 
 struct RunningInstance {
+    slot: u32,
     api_level: u32,
     flavor: ImageFlavor,
+    device_profile: DeviceProfile,
     console_port: u16,
     child: Child,
     km_stop: Arc<AtomicBool>,
+    km_reload: Arc<AtomicBool>,
     km_handle: Option<JoinHandle<()>>,
 }
 
@@ -250,11 +254,14 @@ struct DroidVmLauncher {
     resolution: ResolutionPreset,
     landscape: bool,
     quick_boot: bool,
+    device_profile: DeviceProfile,
+    hud_overlay: bool,
+    live_hud_enabled: Arc<AtomicBool>,
     input_mode: InputMode,
     live_input_mode: Arc<AtomicU8>,
     keymap_choice: KeymapChoice,
-    // Running Android process
-    running: Option<RunningInstance>,
+    // Running Android instances (multi-instance capable)
+    instances: Vec<RunningInstance>,
     // Background download status
     download: Arc<Mutex<DownloadState>>,
     // Interactive keymap studio state
@@ -263,6 +270,8 @@ struct DroidVmLauncher {
     editor_path: PathBuf,
     editor_dirty: bool,
     dragging: Option<DragTarget>,
+    selected_tap: Option<usize>,
+    awaiting_rebind: bool,
     // Hardware probe & logs
     hw: HardwareSnapshot,
     logs: Arc<Mutex<Vec<String>>>,
@@ -302,7 +311,7 @@ impl DroidVmLauncher {
             if hw.xapic_ok { "on" } else { "off" }
         )];
 
-        Self {
+        let mut app = Self {
             tab: NavTab::Instances,
             selected_api,
             selected_flavor,
@@ -312,10 +321,13 @@ impl DroidVmLauncher {
             resolution: ResolutionPreset::Hd900,
             landscape: true,
             quick_boot: true,
+            device_profile: DeviceProfile::RogPhone8,
+            hud_overlay: true,
+            live_hud_enabled: Arc::new(AtomicBool::new(true)),
             input_mode: InputMode::Joystick,
             live_input_mode: Arc::new(AtomicU8::new(InputMode::Joystick as u8)),
             keymap_choice: KeymapChoice::Fps,
-            running: None,
+            instances: Vec::new(),
             download: Arc::new(Mutex::new(DownloadState {
                 active: false,
                 label: String::new(),
@@ -329,12 +341,151 @@ impl DroidVmLauncher {
             editor_path,
             editor_dirty: false,
             dragging: None,
+            selected_tap: Some(0),
+            awaiting_rebind: false,
             hw,
             logs: Arc::new(Mutex::new(init_logs)),
             opt_busy: Arc::new(AtomicBool::new(false)),
             dark_chrome_applied: false,
             logo_tex: None,
+        };
+        app.load_settings();
+        app
+    }
+
+    fn settings_path() -> PathBuf {
+        droidvm_data_dir().join("settings.cfg")
+    }
+
+    fn load_settings(&mut self) {
+        let Ok(txt) = std::fs::read_to_string(Self::settings_path()) else {
+            return;
+        };
+        for raw in txt.lines() {
+            let Some((k, v)) = raw.trim().split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "api" => {
+                    if let Ok(a) = v.parse::<u32>()
+                        && (32..=36).contains(&a)
+                    {
+                        self.selected_api = a;
+                    }
+                }
+                "flavor" => {
+                    self.selected_flavor = if v == "aosp" {
+                        ImageFlavor::Aosp
+                    } else {
+                        ImageFlavor::PlayStore
+                    };
+                }
+                "cpus" => {
+                    if let Ok(c) = v.parse::<u32>()
+                        && [2, 4, 6, 8].contains(&c)
+                    {
+                        self.cpus = c;
+                    }
+                }
+                "ram_gb" => {
+                    if let Ok(r) = v.parse::<u32>()
+                        && [2, 4, 6, 8].contains(&r)
+                    {
+                        self.ram_gb = r;
+                    }
+                }
+                "fps" => {
+                    if let Ok(f) = v.parse::<u32>()
+                        && [60, 120].contains(&f)
+                    {
+                        self.fps = f;
+                    }
+                }
+                "resolution" => {
+                    self.resolution = match v {
+                        "720" => ResolutionPreset::Hd720,
+                        "1080" => ResolutionPreset::Fhd1080,
+                        _ => ResolutionPreset::Hd900,
+                    };
+                }
+                "landscape" => self.landscape = v != "false" && v != "0",
+                "quick_boot" => self.quick_boot = v != "false" && v != "0",
+                "hud_overlay" => {
+                    self.hud_overlay = v != "false" && v != "0";
+                    self.live_hud_enabled
+                        .store(self.hud_overlay, Ordering::Release);
+                }
+                "device_profile" => {
+                    if let Some(dp) = DeviceProfile::parse_str(v) {
+                        self.device_profile = dp;
+                    }
+                }
+                "input_mode" => {
+                    if let Some(m) = InputMode::parse_str(v) {
+                        self.input_mode = m;
+                        self.live_input_mode.store(m as u8, Ordering::Release);
+                    }
+                }
+                "keymap" => {
+                    self.keymap_choice = match v {
+                        "moba" => KeymapChoice::Moba,
+                        "action" => KeymapChoice::Action,
+                        _ => KeymapChoice::Fps,
+                    };
+                }
+                _ => {}
+            }
         }
+    }
+
+    fn save_settings(&self) {
+        let p = Self::settings_path();
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let res_slug = match self.resolution {
+            ResolutionPreset::Hd720 => "720",
+            ResolutionPreset::Hd900 => "900",
+            ResolutionPreset::Fhd1080 => "1080",
+        };
+        let flv_slug = match self.selected_flavor {
+            ImageFlavor::Aosp => "aosp",
+            ImageFlavor::PlayStore => "playstore",
+        };
+        let mode_slug = match self.input_mode {
+            InputMode::Joystick => "joystick",
+            InputMode::Manual => "manual",
+            InputMode::External => "external",
+        };
+        let body = format!(
+            "api={}\nflavor={flv_slug}\ncpus={}\nram_gb={}\nfps={}\nresolution={res_slug}\n\
+             landscape={}\nquick_boot={}\nhud_overlay={}\ndevice_profile={}\ninput_mode={mode_slug}\nkeymap={}\n",
+            self.selected_api,
+            self.cpus,
+            self.ram_gb,
+            self.fps,
+            self.landscape,
+            self.quick_boot,
+            self.hud_overlay,
+            self.device_profile.slug(),
+            self.keymap_choice.slug(),
+        );
+        let _ = std::fs::write(p, body);
+    }
+
+    fn next_free_slot_and_port(&self) -> (u32, u16) {
+        let mut slot = 1u32;
+        let mut port = 5554u16;
+        while self
+            .instances
+            .iter()
+            .any(|i| i.slot == slot || i.console_port == port)
+        {
+            slot += 1;
+            port = port.saturating_add(2);
+        }
+        (slot, port)
     }
 
     fn log(&self, msg: impl Into<String>) {
@@ -445,10 +596,6 @@ impl DroidVmLauncher {
     }
 
     fn launch_selected(&mut self, pure_rust: bool) {
-        if self.running.is_some() {
-            self.log("An Android instance is already running — stop it before starting another.");
-            return;
-        }
         let Some(installed) = find_installed_image_flavor(self.selected_api, self.selected_flavor)
         else {
             self.log(format!(
@@ -459,11 +606,18 @@ impl DroidVmLauncher {
             return;
         };
 
+        let (slot, console_port) = self.next_free_slot_and_port();
+        if console_port > 5584 {
+            self.log("Maximum concurrent instance limit reached (ports 5554–5584).");
+            return;
+        }
+        let adb_port = console_port + 1;
+
         if pure_rust {
             let exe = match std::env::current_exe() {
                 Ok(p) => p,
                 Err(e) => {
-                    self.log(format!("Cannot locate droidvm.exe: {e}"));
+                    self.log(format!("Cannot locate valkyr.exe: {e}"));
                     return;
                 }
             };
@@ -476,6 +630,8 @@ impl DroidVmLauncher {
                 &self.cpus.min(4).to_string(),
                 "--ram-mb",
                 &(self.ram_gb * 1024).to_string(),
+                "--adb-port",
+                &adb_port.to_string(),
             ]);
             if self.selected_flavor == ImageFlavor::PlayStore {
                 cmd.arg("--playstore");
@@ -483,15 +639,18 @@ impl DroidVmLauncher {
             match cmd.spawn() {
                 Ok(child) => {
                     self.log(format!(
-                        "Started Pure-Rust WHPX VMM (PID {}) · ADB on 127.0.0.1:5555",
+                        "Started Pure-Rust WHPX VMM #{slot} (PID {}) · ADB on 127.0.0.1:{adb_port}",
                         child.id()
                     ));
-                    self.running = Some(RunningInstance {
+                    self.instances.push(RunningInstance {
+                        slot,
                         api_level: self.selected_api,
                         flavor: self.selected_flavor,
-                        console_port: 5554,
+                        device_profile: self.device_profile,
+                        console_port,
                         child,
                         km_stop: Arc::new(AtomicBool::new(false)),
+                        km_reload: Arc::new(AtomicBool::new(false)),
                         km_handle: None,
                     });
                 }
@@ -517,7 +676,9 @@ impl DroidVmLauncher {
             headless: false,
             gaming: true,
             cold_boot: !self.quick_boot,
-            adb_port: 5555,
+            adb_port,
+            instance_slot: slot,
+            device_profile: self.device_profile,
         };
 
         let built = match ext.kind {
@@ -532,13 +693,13 @@ impl DroidVmLauncher {
                     &installed.system_img,
                     ram_mb,
                     self.cpus,
-                    5555,
+                    adb_port,
                 ),
-                5554,
+                console_port,
             )),
         };
 
-        let (mut cmd, console_port) = match built {
+        let (mut cmd, actual_port) = match built {
             Ok(pair) => pair,
             Err(e) => {
                 self.log(format!("Launch setup error: {e}"));
@@ -548,23 +709,42 @@ impl DroidVmLauncher {
 
         match cmd.spawn() {
             Ok(child) => {
+                let emu_pid = child.id();
                 let km_stop = Arc::new(AtomicBool::new(false));
+                let km_reload = Arc::new(AtomicBool::new(false));
                 self.live_input_mode
                     .store(self.input_mode as u8, Ordering::Release);
+                self.live_hud_enabled
+                    .store(self.hud_overlay, Ordering::Release);
+
+                // Apply friendly spoofed device name post-boot via ADB as well.
+                adb::run_after_boot(
+                    actual_port,
+                    km_stop.clone(),
+                    format!(
+                        "settings put global device_name '{}'",
+                        self.device_profile.friendly_name()
+                    ),
+                );
+
                 let km_handle = match load_or_create_profile(self.keymap_choice.slug()) {
                     Ok((prof, path)) => {
                         self.log(format!(
-                            "Input connector armed: {} (preset '{}') · F8 cycle Joystick/External/Manual · F9 reload",
+                            "Instance #{slot} armed on emulator-{actual_port} · {} ({}) · {} · F8 mode · ~ aim-lock · F10 HUD",
+                            self.device_profile.short_label(),
+                            self.device_profile.model(),
                             self.input_mode.label(),
-                            prof.name
                         ));
-                        Some(spawn_keymapper(
-                            prof,
-                            path,
-                            console_port,
-                            self.live_input_mode.clone(),
-                            km_stop.clone(),
-                        ))
+                        Some(spawn_keymapper(InputBridgeConfig {
+                            profile: prof,
+                            cfg_path: path,
+                            console_port: actual_port,
+                            emulator_pid: Some(emu_pid),
+                            mode: self.live_input_mode.clone(),
+                            hud_enabled: self.live_hud_enabled.clone(),
+                            reload_signal: km_reload.clone(),
+                            stop: km_stop.clone(),
+                        }))
                     }
                     Err(e) => {
                         self.log(format!("Keymap load warning: {e}"));
@@ -572,23 +752,15 @@ impl DroidVmLauncher {
                     }
                 };
 
-                self.log(format!(
-                    "Launched Android {} · {} (PID {}, {} vCPUs, {} GB, {} FPS, {}×{})",
-                    api_to_android_ver(self.selected_api),
-                    self.selected_flavor.label(),
-                    child.id(),
-                    self.cpus,
-                    self.ram_gb,
-                    self.fps,
-                    width,
-                    height
-                ));
-                self.running = Some(RunningInstance {
+                self.instances.push(RunningInstance {
+                    slot,
                     api_level: self.selected_api,
                     flavor: self.selected_flavor,
-                    console_port,
+                    device_profile: self.device_profile,
+                    console_port: actual_port,
                     child,
                     km_stop,
+                    km_reload,
                     km_handle,
                 });
             }
@@ -596,8 +768,9 @@ impl DroidVmLauncher {
         }
     }
 
-    fn stop_running(&mut self) {
-        if let Some(mut inst) = self.running.take() {
+    fn stop_instance_by_port(&mut self, port: u16) {
+        if let Some(pos) = self.instances.iter().position(|i| i.console_port == port) {
+            let mut inst = self.instances.remove(pos);
             inst.km_stop.store(true, Ordering::Release);
             if let Some(adb_exe) = adb::find_adb() {
                 let serial = format!("emulator-{}", inst.console_port);
@@ -611,44 +784,42 @@ impl DroidVmLauncher {
                 let _ = h.join();
             }
             self.log(format!(
-                "Stopped Android {} · {}.",
+                "Stopped Instance #{} (Android {} · emulator-{}).",
+                inst.slot,
                 api_to_android_ver(inst.api_level),
-                inst.flavor.label()
+                inst.console_port
             ));
         }
     }
 
     fn poll_running(&mut self) {
-        let exited = if let Some(ref mut inst) = self.running {
-            matches!(inst.child.try_wait(), Ok(Some(_)))
-        } else {
-            false
-        };
-        if exited && let Some(mut inst) = self.running.take() {
-            inst.km_stop.store(true, Ordering::Release);
-            if let Some(h) = inst.km_handle.take() {
-                let _ = h.join();
+        let mut exited_ports = Vec::new();
+        for inst in &mut self.instances {
+            if matches!(inst.child.try_wait(), Ok(Some(_))) {
+                exited_ports.push(inst.console_port);
             }
-            self.log(format!(
-                "Android {} · {} exited.",
-                api_to_android_ver(inst.api_level),
-                inst.flavor.label()
-            ));
+        }
+        for port in exited_ports {
+            if let Some(pos) = self.instances.iter().position(|i| i.console_port == port) {
+                let mut inst = self.instances.remove(pos);
+                inst.km_stop.store(true, Ordering::Release);
+                if let Some(h) = inst.km_handle.take() {
+                    let _ = h.join();
+                }
+                self.log(format!(
+                    "Instance #{} (Android {} · emulator-{}) closed.",
+                    inst.slot,
+                    api_to_android_ver(inst.api_level),
+                    inst.console_port
+                ));
+            }
         }
     }
 
-    fn install_apk_dialog(&self) {
-        let Some(apk_path) = rfd::FileDialog::new()
-            .add_filter("Android Package", &["apk"])
-            .set_title("Install APK into Valkyr")
-            .pick_file()
-        else {
-            return;
-        };
-        let target = self
-            .running
-            .as_ref()
-            .map(|r| format!("emulator-{}", r.console_port));
+    fn install_apk_path(&self, apk_path: PathBuf, port: Option<u16>) {
+        let target = port
+            .or_else(|| self.instances.first().map(|r| r.console_port))
+            .map(|p| format!("emulator-{p}"));
         let logs = self.logs.clone();
         self.log(format!("Installing {}...", apk_path.display()));
         std::thread::spawn(move || match adb::install_apk(&apk_path, target.as_deref()) {
@@ -665,12 +836,21 @@ impl DroidVmLauncher {
         });
     }
 
-    fn open_adb_shell(&self) {
+    fn install_apk_dialog(&self) {
+        if let Some(apk_path) = rfd::FileDialog::new()
+            .add_filter("Android Package", &["apk"])
+            .set_title("Install APK into Valkyr")
+            .pick_file()
+        {
+            self.install_apk_path(apk_path, None);
+        }
+    }
+
+    fn open_adb_shell_port(&self, port: Option<u16>) {
         if let Some(adb_exe) = adb::find_adb() {
-            let serial = self
-                .running
-                .as_ref()
-                .map(|r| format!("emulator-{}", r.console_port))
+            let serial = port
+                .or_else(|| self.instances.first().map(|r| r.console_port))
+                .map(|p| format!("emulator-{p}"))
                 .unwrap_or_else(|| "127.0.0.1:5555".into());
             let _ = Command::new("cmd.exe")
                 .args([
@@ -689,14 +869,13 @@ impl DroidVmLauncher {
         }
     }
 
-    fn run_gaming_debloat(&self, debloat: bool) {
+    fn run_gaming_debloat(&self, debloat: bool, port: Option<u16>) {
         if self.opt_busy.swap(true, Ordering::AcqRel) {
             return;
         }
-        let target = self
-            .running
-            .as_ref()
-            .map(|r| format!("emulator-{}", r.console_port));
+        let target = port
+            .or_else(|| self.instances.first().map(|r| r.console_port))
+            .map(|p| format!("emulator-{p}"));
         let logs = self.logs.clone();
         let busy = self.opt_busy.clone();
         if debloat {
@@ -1161,14 +1340,55 @@ fn sidebar_nav_item(
 }
 
 impl eframe::App for DroidVmLauncher {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_settings();
+        for inst in &mut self.instances {
+            inst.km_stop.store(true, Ordering::Release);
+            if let Some(h) = inst.km_handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_running();
 
-        // Sync live mode changes triggered in-game by F8 back into the Launcher UI.
-        let live_mode = InputMode::from_u8(self.live_input_mode.load(Ordering::Acquire));
-        if self.running.is_some() && live_mode != self.input_mode {
-            self.input_mode = live_mode;
-            self.log(format!("Input mode switched -> {}", self.input_mode.label()));
+        // Sync live mode & HUD changes triggered in-game (F8 / F10) back into the Launcher UI.
+        if !self.instances.is_empty() {
+            let live_mode = InputMode::from_u8(self.live_input_mode.load(Ordering::Acquire));
+            if live_mode != self.input_mode {
+                self.input_mode = live_mode;
+                self.save_settings();
+                self.log(format!("Input mode switched -> {}", self.input_mode.label()));
+            }
+            let live_hud = self.live_hud_enabled.load(Ordering::Acquire);
+            if live_hud != self.hud_overlay {
+                self.hud_overlay = live_hud;
+                self.save_settings();
+                self.log(format!(
+                    "In-game HUD overlay -> {}",
+                    if self.hud_overlay { "ON" } else { "OFF" }
+                ));
+            }
+        }
+
+        // Drag-and-drop `.apk` installation onto the Valkyr Launcher window!
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        for f in dropped_files {
+            if let Some(path) = f.path {
+                if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+                {
+                    self.install_apk_path(path, None);
+                } else {
+                    self.log(format!(
+                        "Ignored dropped file (expected .apk): {}",
+                        path.display()
+                    ));
+                }
+            }
         }
 
         if !self.dark_chrome_applied
@@ -1189,7 +1409,7 @@ impl eframe::App for DroidVmLauncher {
 
         let dl_active = self.download.lock().map(|d| d.active).unwrap_or(false);
         let opt_active = self.opt_busy.load(Ordering::Acquire);
-        if dl_active || opt_active || self.running.is_some() {
+        if dl_active || opt_active || !self.instances.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
 
@@ -1314,7 +1534,7 @@ impl eframe::App for DroidVmLauncher {
                         (SEMANTIC_AMBER, "Downloading")
                     } else if opt_active {
                         (SEMANTIC_AMBER, "Optimizing")
-                    } else if self.running.is_some() {
+                    } else if !self.instances.is_empty() {
                         (ACCENT, "Android Running")
                     } else {
                         (ACCENT, "Idle")
@@ -1329,14 +1549,17 @@ impl eframe::App for DroidVmLauncher {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new("FPS Look").font(body_font(11.0)).color(TEXT_MUTED));
-                        keycap(ui, "RMB");
+                        ui.label(RichText::new("HUD").font(body_font(11.0)).color(TEXT_MUTED));
+                        keycap(ui, "F10");
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Reload Keymap").font(body_font(11.0)).color(TEXT_MUTED));
+                        ui.label(RichText::new("FPS Lock").font(body_font(11.0)).color(TEXT_MUTED));
+                        keycap(ui, "~");
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Reload").font(body_font(11.0)).color(TEXT_MUTED));
                         keycap(ui, "F9");
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Cycle Joystick / External / Manual")
+                            RichText::new("Mode")
                                 .font(body_font(11.0))
                                 .color(TEXT_MUTED),
                         );
@@ -1374,6 +1597,23 @@ impl eframe::App for DroidVmLauncher {
                         g.error.clone(),
                     )
                 };
+
+                if hovering_files {
+                    Frame::NONE
+                        .fill(ACCENT_TINT)
+                        .stroke(Stroke::new(1.5_f32, ACCENT))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Drop .apk file anywhere to install into your running Android instance")
+                                    .font(bold_font(13.0))
+                                    .color(ACCENT),
+                            );
+                        });
+                    ui.add_space(10.0);
+                }
 
                 if dl_snap.0 {
                     surface_card().show(ui, |ui| {
@@ -1446,7 +1686,7 @@ impl DroidVmLauncher {
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            segmented_control(
+            if segmented_control(
                 ui,
                 &mut self.selected_api,
                 &[
@@ -1456,27 +1696,27 @@ impl DroidVmLauncher {
                     (35, "Android 15"),
                     (36, "Android 16"),
                 ],
-            );
-            segmented_control(
+            ) {
+                self.save_settings();
+            }
+            if segmented_control(
                 ui,
                 &mut self.selected_flavor,
                 &[
                     (ImageFlavor::PlayStore, "Google Play + ARM64"),
                     (ImageFlavor::Aosp, "AOSP"),
                 ],
-            );
+            ) {
+                self.save_settings();
+            }
         });
 
         ui.add_space(12.0);
 
-        // --- Primary Instance Action Surface ---
+        // --- Primary Instance Action Surface + Multi-Instance Manager ---
         let is_installed =
             find_installed_image_flavor(self.selected_api, self.selected_flavor).is_some();
-        let is_running_selected = self
-            .running
-            .as_ref()
-            .is_some_and(|r| r.api_level == self.selected_api && r.flavor == self.selected_flavor);
-        let any_running = self.running.is_some();
+        let running_count = self.instances.len();
         let (w, h) = self.resolution.dims(self.landscape);
 
         surface_card().show(ui, |ui| {
@@ -1492,8 +1732,8 @@ impl DroidVmLauncher {
                     .color(TEXT_PRIMARY),
                 );
                 ui.add_space(8.0);
-                if is_running_selected {
-                    let run_lbl = format!("Running · {}", self.input_mode.label());
+                if running_count > 0 {
+                    let run_lbl = format!("{running_count} Running · {}", self.input_mode.label());
                     status_badge(ui, &run_lbl, ACCENT, ACCENT_TINT, ACCENT);
                 } else if is_installed {
                     status_badge(ui, "Ready", ACCENT, ACCENT_TINT, ACCENT);
@@ -1510,8 +1750,10 @@ impl DroidVmLauncher {
             ui.add_space(5.0);
             ui.label(
                 RichText::new(format!(
-                    "API {}  ·  {} vCPUs  ·  {} GB RAM  ·  {} FPS  ·  {}×{}  ·  Input: {} ({})  ·  {}",
+                    "API {}  ·  {} ({})  ·  {} vCPUs  ·  {} GB  ·  {} FPS  ·  {}×{}  ·  {} ({})",
                     self.selected_api,
+                    self.device_profile.short_label(),
+                    self.device_profile.model(),
                     self.cpus,
                     self.ram_gb,
                     self.fps,
@@ -1519,57 +1761,22 @@ impl DroidVmLauncher {
                     h,
                     self.input_mode.label(),
                     self.keymap_choice.label(),
-                    if self.quick_boot { "Quick-Boot" } else { "Cold Boot" }
                 ))
                 .font(mono_font(11.5))
                 .color(TEXT_SECONDARY),
             );
-            ui.add_space(14.0);
+            ui.add_space(12.0);
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if is_running_selected {
-                    if action_button(ui, Some(IconKind::Stop), "Stop Android", BtnStyle::Danger, true)
+                if is_installed {
+                    let launch_lbl = if running_count == 0 {
+                        "Launch Android"
+                    } else {
+                        "Launch New Instance"
+                    };
+                    if action_button(ui, Some(IconKind::Play), launch_lbl, BtnStyle::Primary, true)
                         .clicked()
-                    {
-                        self.stop_running();
-                    }
-                    if action_button(
-                        ui,
-                        Some(IconKind::Tune),
-                        if opt_active { "Optimizing..." } else { "Optimize & Debloat" },
-                        BtnStyle::Secondary,
-                        !opt_active,
-                    )
-                    .clicked()
-                    {
-                        self.run_gaming_debloat(true);
-                    }
-                    if action_button(
-                        ui,
-                        Some(IconKind::Reset),
-                        "Restore Apps",
-                        BtnStyle::Ghost,
-                        !opt_active,
-                    )
-                    .clicked()
-                    {
-                        self.run_gaming_debloat(false);
-                    }
-                    if action_button(ui, Some(IconKind::Terminal), "ADB Shell", BtnStyle::Ghost, true)
-                        .clicked()
-                    {
-                        self.open_adb_shell();
-                    }
-                } else if is_installed {
-                    if action_button(
-                        ui,
-                        Some(IconKind::Play),
-                        "Launch Android",
-                        BtnStyle::Primary,
-                        !any_running,
-                    )
-                    .clicked()
                     {
                         self.launch_selected(false);
                     }
@@ -1582,14 +1789,14 @@ impl DroidVmLauncher {
                     )
                     .clicked()
                     {
-                        self.run_gaming_debloat(true);
+                        self.run_gaming_debloat(true, None);
                     }
                     if action_button(
                         ui,
                         Some(IconKind::Cpu),
                         "Pure-Rust WHPX",
                         BtnStyle::Secondary,
-                        !any_running,
+                        true,
                     )
                     .clicked()
                     {
@@ -1598,7 +1805,7 @@ impl DroidVmLauncher {
                     if action_button(ui, Some(IconKind::Terminal), "ADB Shell", BtnStyle::Ghost, true)
                         .clicked()
                     {
-                        self.open_adb_shell();
+                        self.open_adb_shell_port(None);
                     }
                 } else if action_button(
                     ui,
@@ -1612,27 +1819,91 @@ impl DroidVmLauncher {
                     self.start_download_android(self.selected_api, self.selected_flavor);
                 }
             });
+
+            // Live Multi-Instance Strip (when 1+ instances are running)
+            if !self.instances.is_empty() {
+                ui.add_space(12.0);
+                hairline(ui);
+                ui.add_space(8.0);
+                let mut stop_port: Option<u16> = None;
+                let mut shell_port: Option<u16> = None;
+                let mut debloat_req: Option<(bool, u16)> = None;
+                for (idx, inst) in self.instances.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(4.0);
+                    }
+                    ui.horizontal(|ui| {
+                        status_badge(
+                            ui,
+                            &format!("#{} · emulator-{}", inst.slot, inst.console_port),
+                            ACCENT,
+                            ACCENT_TINT,
+                            ACCENT,
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Android {} · {} · {}",
+                                api_to_android_ver(inst.api_level),
+                                inst.flavor.label(),
+                                inst.device_profile.short_label()
+                            ))
+                            .font(body_font(12.0))
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_button(ui, Some(IconKind::Stop), "Stop", BtnStyle::Danger, true)
+                                .clicked()
+                            {
+                                stop_port = Some(inst.console_port);
+                            }
+                            if action_button(ui, None, "ADB", BtnStyle::Ghost, true).clicked() {
+                                shell_port = Some(inst.console_port);
+                            }
+                            if action_button(ui, None, "Restore", BtnStyle::Ghost, !opt_active)
+                                .clicked()
+                            {
+                                debloat_req = Some((false, inst.console_port));
+                            }
+                            if action_button(ui, None, "Debloat", BtnStyle::Secondary, !opt_active)
+                                .clicked()
+                            {
+                                debloat_req = Some((true, inst.console_port));
+                            }
+                        });
+                    });
+                }
+                if let Some(p) = stop_port {
+                    self.stop_instance_by_port(p);
+                }
+                if let Some(p) = shell_port {
+                    self.open_adb_shell_port(Some(p));
+                }
+                if let Some((d, p)) = debloat_req {
+                    self.run_gaming_debloat(d, Some(p));
+                }
+            }
         });
 
         ui.add_space(12.0);
 
-        // --- Performance & Gaming Configuration ---
+        // --- Performance, Device Spoofer & Input Configuration ---
         surface_card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("Performance & Display")
+                RichText::new("Performance, Device Spoofer & Input")
                     .font(bold_font(14.0))
                     .color(TEXT_PRIMARY),
             );
             ui.add_space(8.0);
 
+            let mut settings_changed = false;
             egui::Grid::new("perf_grid_v2")
                 .num_columns(4)
                 .spacing([20.0, 8.0])
                 .show(ui, |ui| {
                     let row_lbl = |ui: &mut egui::Ui, text: &str| {
                         ui.allocate_ui_with_layout(
-                            Vec2::new(84.0, 32.0),
+                            Vec2::new(88.0, 32.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.label(RichText::new(text).font(body_font(12.5)).color(TEXT_SECONDARY));
@@ -1641,14 +1912,14 @@ impl DroidVmLauncher {
                     };
 
                     row_lbl(ui, "CPU Cores");
-                    segmented_control(
+                    settings_changed |= segmented_control(
                         ui,
                         &mut self.cpus,
                         &[(2, "2"), (4, "4"), (6, "6"), (8, "8")],
                     );
 
                     row_lbl(ui, "Memory");
-                    segmented_control(
+                    settings_changed |= segmented_control(
                         ui,
                         &mut self.ram_gb,
                         &[(2, "2 GB"), (4, "4 GB"), (6, "6 GB"), (8, "8 GB")],
@@ -1656,7 +1927,7 @@ impl DroidVmLauncher {
                     ui.end_row();
 
                     row_lbl(ui, "Resolution");
-                    segmented_control(
+                    settings_changed |= segmented_control(
                         ui,
                         &mut self.resolution,
                         &[
@@ -1667,18 +1938,19 @@ impl DroidVmLauncher {
                     );
 
                     row_lbl(ui, "Refresh Rate");
-                    segmented_control(ui, &mut self.fps, &[(60, "60 FPS"), (120, "120 FPS")]);
+                    settings_changed |=
+                        segmented_control(ui, &mut self.fps, &[(60, "60 FPS"), (120, "120 FPS")]);
                     ui.end_row();
 
                     row_lbl(ui, "Orientation");
-                    segmented_control(
+                    settings_changed |= segmented_control(
                         ui,
                         &mut self.landscape,
                         &[(true, "Landscape"), (false, "Portrait")],
                     );
 
                     row_lbl(ui, "Keymap Preset");
-                    segmented_control(
+                    settings_changed |= segmented_control(
                         ui,
                         &mut self.keymap_choice,
                         &[
@@ -1690,7 +1962,7 @@ impl DroidVmLauncher {
                     ui.end_row();
 
                     row_lbl(ui, "Boot Mode");
-                    segmented_control(
+                    settings_changed |= segmented_control(
                         ui,
                         &mut self.quick_boot,
                         &[(true, "Quick-Boot (~4s)"), (false, "Cold Boot")],
@@ -1706,10 +1978,11 @@ impl DroidVmLauncher {
                             (InputMode::External, "External KB"),
                         ],
                     ) {
+                        settings_changed = true;
                         self.live_input_mode
                             .store(self.input_mode as u8, Ordering::Release);
                         let desc = match self.input_mode {
-                            InputMode::Joystick => "WASD touch joystick + hotkeys active",
+                            InputMode::Joystick => "WASD joystick + FPS cursor-lock (~) + skill-shots",
                             InputMode::Manual => "direct mouse touch & soft keyboard",
                             InputMode::External => {
                                 "laptop connected as external USB/BT hardware keyboard"
@@ -1718,7 +1991,43 @@ impl DroidVmLauncher {
                         self.log(format!("Input mode -> {} ({desc})", self.input_mode.label()));
                     }
                     ui.end_row();
+
+                    row_lbl(ui, "In-Game HUD");
+                    if segmented_control(
+                        ui,
+                        &mut self.hud_overlay,
+                        &[(true, "On (F10)"), (false, "Off")],
+                    ) {
+                        settings_changed = true;
+                        self.live_hud_enabled
+                            .store(self.hud_overlay, Ordering::Release);
+                    }
+
+                    row_lbl(ui, "Phone Model");
+                    if segmented_control(
+                        ui,
+                        &mut self.device_profile,
+                        &[
+                            (DeviceProfile::RogPhone8, "ROG 8"),
+                            (DeviceProfile::GalaxyS24Ultra, "S24U"),
+                            (DeviceProfile::RedMagic9Pro, "RedMagic"),
+                            (DeviceProfile::OnePlus12, "OP12"),
+                            (DeviceProfile::Pixel8Pro, "Pixel 8"),
+                        ],
+                    ) {
+                        settings_changed = true;
+                        self.log(format!(
+                            "Phone spoofer -> {} ({})",
+                            self.device_profile.friendly_name(),
+                            self.device_profile.model()
+                        ));
+                    }
+                    ui.end_row();
                 });
+
+            if settings_changed {
+                self.save_settings();
+            }
         });
 
         ui.add_space(12.0);
@@ -1866,8 +2175,12 @@ impl DroidVmLauncher {
                 match save_profile(&self.editor_profile, &self.editor_path) {
                     Ok(()) => {
                         self.editor_dirty = false;
+                        // Trigger immediate live hot-reload in every running Android instance!
+                        for inst in &self.instances {
+                            inst.km_reload.store(true, Ordering::Release);
+                        }
                         self.log(format!(
-                            "Saved '{}' to {} — press F9 in-game to hot-reload.",
+                            "Saved '{}' to {} (applied live to running instances!).",
                             self.editor_profile.name,
                             self.editor_path.display()
                         ));
@@ -1876,14 +2189,64 @@ impl DroidVmLauncher {
                 }
             }
 
+            if action_button(ui, Some(IconKind::Package), "Add Button", BtnStyle::Secondary, true)
+                .clicked()
+            {
+                let n = self.editor_profile.taps.len() + 1;
+                self.editor_profile.taps.push(TapBinding {
+                    name: format!("btn{n}"),
+                    vk: 0x47, // 'G'
+                    x: 0.50,
+                    y: 0.50,
+                    skill_shot: self.editor_preset == "moba",
+                });
+                self.selected_tap = Some(self.editor_profile.taps.len() - 1);
+                self.awaiting_rebind = false;
+                self.editor_dirty = true;
+            }
+
             if action_button(ui, Some(IconKind::Reset), "Reset Preset", BtnStyle::Ghost, true)
                 .clicked()
             {
                 self.editor_profile = KeymapProfile::preset(&self.editor_preset);
+                self.selected_tap = (!self.editor_profile.taps.is_empty()).then_some(0);
+                self.awaiting_rebind = false;
                 self.editor_dirty = true;
-                self.log(format!("Reset '{}' layout to defaults (click Save Profile to write).", self.editor_preset));
+                self.log(format!(
+                    "Reset '{}' layout to defaults (click Save Profile to apply).",
+                    self.editor_preset
+                ));
             }
         });
+
+        // Capture next pressed key when user clicks "Rebind Key" in the inspector bar!
+        if self.awaiting_rebind
+            && let Some(idx) = self.selected_tap
+            && let Some(tap) = self.editor_profile.taps.get_mut(idx)
+        {
+            let pressed_vk = ui.input(|inp| {
+                for ev in &inp.events {
+                    if let egui::Event::Key {
+                        key, pressed: true, ..
+                    } = ev
+                        && let Some(vk) = egui_key_to_vk(*key)
+                    {
+                        return Some(vk);
+                    }
+                }
+                None
+            });
+            if let Some(vk) = pressed_vk {
+                tap.vk = vk;
+                let tap_name = tap.name.clone();
+                self.awaiting_rebind = false;
+                self.editor_dirty = true;
+                self.log(format!(
+                    "Bound '{tap_name}' -> {}",
+                    vk_to_name(vk).unwrap_or_else(|| "?".into())
+                ));
+            }
+        }
 
         ui.add_space(16.0);
 
@@ -1913,6 +2276,23 @@ impl DroidVmLauncher {
                 Sense::click_and_drag(),
             );
 
+            // Click to select any hotkey badge for editing/rebinding
+            if resp.clicked()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                for (i, tap) in self.editor_profile.taps.iter().enumerate() {
+                    let tp = Pos2::new(
+                        rect.left() + tap.x * rect.width(),
+                        rect.top() + tap.y * rect.height(),
+                    );
+                    if pos.distance(tp) <= 24.0 {
+                        self.selected_tap = Some(i);
+                        self.awaiting_rebind = false;
+                        break;
+                    }
+                }
+            }
+
             // Handle direct drag interaction on WASD, RMB Look, and every hotkey node
             if resp.drag_started()
                 && let Some(pos) = resp.interact_pointer_pos()
@@ -1925,6 +2305,8 @@ impl DroidVmLauncher {
                     );
                     if pos.distance(tp) <= 24.0 {
                         picked = Some(DragTarget::Tap(i));
+                        self.selected_tap = Some(i);
+                        self.awaiting_rebind = false;
                         break;
                     }
                 }
@@ -2106,16 +2488,25 @@ impl DroidVmLauncher {
                 let tx = rect.left() + tap.x * rect.width();
                 let ty = rect.top() + tap.y * rect.height();
                 let active = self.dragging == Some(DragTarget::Tap(i));
+                let selected = self.selected_tap == Some(i);
                 let key_lbl = vk_to_name(tap.vk).unwrap_or_else(|| "?".into());
                 let badge = Rect::from_center_size(Pos2::new(tx, ty), Vec2::new(44.0, 23.0));
-                painter.rect_filled(badge, 5.0, if active { ACCENT_TINT } else { bg_surface_2() });
+                let stroke_col = if active || selected {
+                    ACCENT
+                } else if tap.skill_shot {
+                    Color32::from_rgb(56, 189, 248)
+                } else {
+                    border_seg_active()
+                };
+                painter.rect_filled(
+                    badge,
+                    5.0,
+                    if active || selected { ACCENT_TINT } else { bg_surface_2() },
+                );
                 painter.rect_stroke(
                     badge,
                     5.0,
-                    Stroke::new(
-                        if active { 1.8_f32 } else { 1.0_f32 },
-                        if active { ACCENT } else { border_seg_active() },
-                    ),
+                    Stroke::new(if active || selected { 1.8_f32 } else { 1.1_f32 }, stroke_col),
                     egui::StrokeKind::Inside,
                 );
                 painter.text(
@@ -2123,19 +2514,103 @@ impl DroidVmLauncher {
                     egui::Align2::CENTER_CENTER,
                     &key_lbl,
                     bold_font(10.5),
-                    if active { ACCENT } else { TEXT_PRIMARY },
+                    if active || selected { ACCENT } else { TEXT_PRIMARY },
                 );
+                let sub = if tap.skill_shot {
+                    format!("{} · aim", tap.name)
+                } else {
+                    tap.name.clone()
+                };
                 painter.text(
                     Pos2::new(tx, ty + 18.0),
                     egui::Align2::CENTER_CENTER,
-                    &tap.name,
+                    &sub,
                     body_font(10.0),
-                    TEXT_MUTED,
+                    if tap.skill_shot {
+                        Color32::from_rgb(56, 189, 248)
+                    } else {
+                        TEXT_MUTED
+                    },
                 );
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
+
+        // --- Selected Button Inspector (Rebind Key / Rename / MOBA Skill-Shot / Delete) ---
+        if let Some(idx) = self.selected_tap
+            && idx < self.editor_profile.taps.len()
+        {
+            surface_card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let mut delete_me = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.label(
+                        RichText::new("Selected Button")
+                            .font(bold_font(12.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    let tap = &mut self.editor_profile.taps[idx];
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut tap.name)
+                                .desired_width(110.0)
+                                .font(mono_font(12.0)),
+                        )
+                        .changed()
+                    {
+                        self.editor_dirty = true;
+                    }
+                    let key_lbl = vk_to_name(tap.vk).unwrap_or_else(|| "?".into());
+                    let rebind_txt = if self.awaiting_rebind {
+                        "Press any key...".to_string()
+                    } else {
+                        format!("Key: {key_lbl} · Rebind")
+                    };
+                    if action_button(
+                        ui,
+                        None,
+                        &rebind_txt,
+                        if self.awaiting_rebind {
+                            BtnStyle::Primary
+                        } else {
+                            BtnStyle::Secondary
+                        },
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.awaiting_rebind = !self.awaiting_rebind;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut tap.skill_shot,
+                            RichText::new("MOBA Skill-Shot Aim")
+                                .font(body_font(12.0))
+                                .color(TEXT_PRIMARY),
+                        )
+                        .changed()
+                    {
+                        self.editor_dirty = true;
+                    }
+                    if action_button(ui, None, "Delete", BtnStyle::Danger, true).clicked() {
+                        delete_me = true;
+                    }
+                });
+                if delete_me {
+                    self.editor_profile.taps.remove(idx);
+                    self.selected_tap = if self.editor_profile.taps.is_empty() {
+                        None
+                    } else {
+                        Some(idx.saturating_sub(1))
+                    };
+                    self.awaiting_rebind = false;
+                    self.editor_dirty = true;
+                }
+            });
+            ui.add_space(10.0);
+        }
 
         // --- Precision Numeric Controls ---
         surface_card().show(ui, |ui| {
@@ -2145,7 +2620,7 @@ impl DroidVmLauncher {
                 if ui
                     .checkbox(
                         &mut self.editor_profile.mouse_look.enabled,
-                        RichText::new("Right-Click FPS Mouse-Look")
+                        RichText::new("FPS Mouse-Look (~ Cursor-Lock & LMB Fire)")
                             .font(body_font(12.5))
                             .color(TEXT_PRIMARY),
                     )
@@ -2297,6 +2772,17 @@ impl DroidVmLauncher {
                 }
             });
         });
+    }
+}
+
+fn egui_key_to_vk(key: egui::Key) -> Option<i32> {
+    use egui::Key;
+    match key {
+        Key::Space => Some(0x20),
+        Key::Tab => Some(0x09),
+        Key::Enter => Some(0x0D),
+        Key::Escape => Some(0x1B),
+        _ => name_to_vk(key.name()),
     }
 }
 
