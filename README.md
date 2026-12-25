@@ -72,18 +72,21 @@
 - **Windows 11 / Windows 10 x64** with **Windows Hypervisor Platform (WHPX)** enabled (*Turn Windows features on or off → Windows Hypervisor Platform*)
 - Vulkan-capable GPU (verified on **NVIDIA GeForce RTX 5070 Laptop GPU · Vulkan 1.4.357**)
 
-### Quick start (GUI Studio)
-1. Download [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest) (or build from source with `cargo build --release`).
-2. Double-click **`valkyr.exe`** to open **Valkyr · Android Gaming Studio**.
+### Quick start (Windows Installer or Portable)
+1. Download **[`Valkyr-0.3.0.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB Windows installer — adds Start Menu & Desktop shortcuts, adds `valkyr` to `PATH`, and supports clean upgrades/uninstalls) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
+2. Open **Valkyr** from the Start Menu or Desktop shortcut (zero console window flash).
 3. Click **Install 3D Runtime** (one-time) and **Download** on **Android 14 · Google Play + ARM64** (recommended) or **Android 12L** (ultra-light gaming).
 4. Click **Launch Android** — once on the Home Screen, click **Optimize & Debloat** for lower idle RAM and smoother 120 FPS frame pacing.
 
-### Build from source
+### Build from source (EXE + MSI)
 ```powershell
 git clone https://github.com/swiftxzs/valkyr.git
 cd valkyr
 cargo build --release
 .\target\release\valkyr.exe
+
+# Optional: build the WiX 5 Windows .msi installer into dist\Valkyr-<version>.msi
+.\installer\build.ps1
 ```
 
 <details>
@@ -153,6 +156,7 @@ cargo build --release
 | `src/virtio/vsock.rs` | VirtIO-Vsock (`DeviceID = 19`, guest CID `3`, 512-packet RX cap), Android Ranchu `qemu_pipe` (`port 5000`/`5001`), host TCP `127.0.0.1:5555` ↔ guest `adbd` |
 | `src/acpi.rs`, `src/irq.rs`, `src/boot.rs` | Spec-valid `RSDP`/`XSDT`/`FADT`/`MADT`/`DSDT` (`\_SB.PCI0` + `_PRT`), 24-pin `IOAPIC` + dual `8259A` PIC, Linux/Android GKI `bzImage` loader |
 | `src/virtio/`, `src/gfxstream.rs` | Split virtqueues (scatter-gather + indirect), `virtio-blk`, `virtio-console`, `virtio-input`, `virtio-gpu` 2D/3D + shared framebuffer blit, DXGI/Vulkan probing |
+| `installer/` | WiX 5 Windows `.msi` definition (`valkyr.wxs`) and build script (`build.ps1`) |
 | `src/display.rs` | Native Win32 dark-mode chrome + Direct3D 11 `DXGI_SWAP_EFFECT_FLIP_DISCARD` presenter |
 
 </details>
@@ -166,7 +170,7 @@ cargo build --release
 
 | I want to… | Open |
 | --- | --- |
-| Download the latest `valkyr.exe` | [GitHub Releases](https://github.com/swiftxzs/valkyr/releases/latest) |
+| Download the latest `.msi` installer or portable `.exe` | [GitHub Releases](https://github.com/swiftxzs/valkyr/releases/latest) |
 | Report a bug or request a game profile | [Issues](https://github.com/swiftxzs/valkyr/issues) |
 | View CI builds & checks | [GitHub Actions](https://github.com/swiftxzs/valkyr/actions) |
 

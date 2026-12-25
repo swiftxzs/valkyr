@@ -964,6 +964,7 @@ pub struct InputBridgeConfig {
     pub mode: Arc<AtomicU8>,
     pub hud_enabled: Arc<AtomicBool>,
     pub reload_signal: Arc<AtomicBool>,
+    pub swap_profile: Arc<Mutex<Option<(KeymapProfile, PathBuf)>>>,
     pub stop: Arc<AtomicBool>,
 }
 
@@ -1018,12 +1019,13 @@ fn find_button_pos(profile: &KeymapProfile, name: &str, fallback: (f32, f32)) ->
 
 fn run_keymapper_loop(cfg: InputBridgeConfig) {
     let mut profile = cfg.profile;
-    let cfg_path = cfg.cfg_path;
+    let mut cfg_path = cfg.cfg_path;
     let console_port = cfg.console_port;
     let emulator_pid = cfg.emulator_pid;
     let shared_mode = cfg.mode;
     let hud_enabled = cfg.hud_enabled;
     let reload_signal = cfg.reload_signal;
+    let swap_profile = cfg.swap_profile;
     let stop = cfg.stop;
 
     let mut client = None;
@@ -1117,7 +1119,31 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             println!("[input-bridge:{console_port}] Mode -> {}", active_mode.label());
         }
 
-        // 2. Instant hot-reload triggered by clicking "Save Profile" in Keymap Studio!
+        // 2a. Live preset hot-swap triggered when user switches FPS/MOBA/Action in Launcher!
+        if let Ok(mut pending_swap) = swap_profile.lock()
+            && let Some((new_prof, new_path)) = pending_swap.take()
+        {
+            release_all(
+                &mut client,
+                &mut joy_active,
+                &mut look_active,
+                &mut lmb_fire_slot,
+                &mut rmb_aim_slot,
+                &mut tap_slots,
+                &mut held_hw_keys,
+            );
+            profile = new_prof;
+            cfg_path = new_path;
+            update_joystick_vk_mask(&profile);
+            hud_ver += 1;
+            println!(
+                "[input-bridge:{console_port}] Swapped live preset -> '{}' ({} buttons)",
+                profile.name,
+                profile.taps.len()
+            );
+        }
+
+        // 2b. Instant hot-reload triggered by clicking "Save Profile" in Keymap Studio!
         if reload_signal.swap(false, Ordering::AcqRel) {
             release_all(
                 &mut client,

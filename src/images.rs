@@ -3,8 +3,11 @@
 
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
@@ -164,6 +167,7 @@ impl InstalledAndroidImage {
             {
                 let wsl_path = format!("/mnt/c/{}", rest.replace('\\', "/"));
                 let _ = Command::new("wsl.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args([
                         "-e",
                         "/usr/sbin/mkfs.ext4",
@@ -319,6 +323,7 @@ pub fn install_gpu_runtime_with_progress<F: FnMut(u64, u64, &str)>(
     on_progress(pkg.size_bytes, pkg.size_bytes.max(1), "Extracting GPU 3D runtime...");
     println!("Extracting GPU 3D runtime...");
     let status = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
             "-Command",
@@ -529,6 +534,7 @@ pub fn download_and_extract_with_progress<F: FnMut(u64, u64, &str)>(
     on_progress(entry.size_bytes, entry.size_bytes.max(1), "Extracting system image...");
     println!("Extracting system image (this may take ~20–40s for Play Store images)...");
     let status = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
             "-Command",

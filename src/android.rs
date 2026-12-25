@@ -10,8 +10,11 @@ use crate::images::{
     ImageFlavor, InstalledAndroidImage, droidvm_data_dir, find_installed_gpu_runtime,
 };
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalVmm {
@@ -217,6 +220,7 @@ pub fn build_gfxstream_avd_command(
 
     if !sysimg_link.exists() {
         let status = Command::new("cmd.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "/C",
                 "mklink",
@@ -235,6 +239,7 @@ pub fn build_gfxstream_avd_command(
         let emu_link = sdk_root.join("emulator");
         if !emu_link.exists() {
             let _ = Command::new("cmd.exe")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "/C",
                     "mklink",
@@ -365,7 +370,7 @@ pub fn build_gfxstream_avd_command(
             "-no-boot-anim",
             "-no-metrics",
             "-prop",
-            &format!("ro.product.model={}", dp.model()),
+            &format!("ro.product.model={}", dp.model().replace(' ', "_")),
             "-prop",
             &format!("ro.product.manufacturer={}", dp.manufacturer()),
             "-prop",
@@ -375,7 +380,7 @@ pub fn build_gfxstream_avd_command(
             "-prop",
             &format!("ro.product.name={}", dp.product_name()),
             "-prop",
-            &format!("persist.sys.device_name={}", dp.friendly_name()),
+            &format!("persist.sys.device_name={}", dp.friendly_name().replace(' ', "_")),
         ]);
     if opts.cold_boot {
         cmd.args(["-no-snapshot-load", "-no-snapshot-save"]);

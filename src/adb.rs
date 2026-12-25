@@ -1,7 +1,10 @@
 //! ADB discovery, APK installation, and 1-click Gaming Debloat & Optimization engine.
 
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Non-essential consumer/telephony bloat packages safe to disable on gaming Android images.
 /// Deliberately preserves Google Play Store (`com.android.vending`), Play Services
@@ -81,6 +84,7 @@ pub fn install_apk(apk_path: &Path, target: Option<&str>) -> Result<String, Stri
         return Err(format!("APK file not found: {}", apk_path.display()));
     }
     let mut cmd = Command::new(&adb);
+    cmd.creation_flags(CREATE_NO_WINDOW);
     if let Some(serial) = target {
         cmd.args(["-s", serial]);
     }
@@ -160,6 +164,7 @@ fn run_gaming_profile(target: Option<&str>, debloat: bool) -> Result<GamingOptim
     };
 
     let mut cmd = Command::new(&adb);
+    cmd.creation_flags(CREATE_NO_WINDOW);
     if let Some(serial) = target {
         cmd.args(["-s", serial]);
     }
@@ -216,12 +221,14 @@ pub fn run_after_boot(
         let deadline = Instant::now() + Duration::from_secs(60);
         while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
             if let Ok(out) = Command::new(&adb_exe)
+                .creation_flags(CREATE_NO_WINDOW)
                 .args(["-s", &serial, "shell", "getprop", "sys.boot_completed"])
                 .output()
                 && out.status.success()
                 && String::from_utf8_lossy(&out.stdout).trim() == "1"
             {
                 let _ = Command::new(&adb_exe)
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args(["-s", &serial, "shell", &shell_cmd])
                     .output();
                 return;

@@ -25,8 +25,11 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
     Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -213,6 +216,7 @@ struct RunningInstance {
     child: Child,
     km_stop: Arc<AtomicBool>,
     km_reload: Arc<AtomicBool>,
+    km_swap: Arc<Mutex<Option<(KeymapProfile, PathBuf)>>>,
     km_handle: Option<JoinHandle<()>>,
 }
 
@@ -651,6 +655,7 @@ impl DroidVmLauncher {
                         child,
                         km_stop: Arc::new(AtomicBool::new(false)),
                         km_reload: Arc::new(AtomicBool::new(false)),
+                        km_swap: Arc::new(Mutex::new(None)),
                         km_handle: None,
                     });
                 }
@@ -712,6 +717,7 @@ impl DroidVmLauncher {
                 let emu_pid = child.id();
                 let km_stop = Arc::new(AtomicBool::new(false));
                 let km_reload = Arc::new(AtomicBool::new(false));
+                let km_swap = Arc::new(Mutex::new(None));
                 self.live_input_mode
                     .store(self.input_mode as u8, Ordering::Release);
                 self.live_hud_enabled
@@ -743,6 +749,7 @@ impl DroidVmLauncher {
                             mode: self.live_input_mode.clone(),
                             hud_enabled: self.live_hud_enabled.clone(),
                             reload_signal: km_reload.clone(),
+                            swap_profile: km_swap.clone(),
                             stop: km_stop.clone(),
                         }))
                     }
@@ -761,6 +768,7 @@ impl DroidVmLauncher {
                     child,
                     km_stop,
                     km_reload,
+                    km_swap,
                     km_handle,
                 });
             }
@@ -772,23 +780,31 @@ impl DroidVmLauncher {
         if let Some(pos) = self.instances.iter().position(|i| i.console_port == port) {
             let mut inst = self.instances.remove(pos);
             inst.km_stop.store(true, Ordering::Release);
-            if let Some(adb_exe) = adb::find_adb() {
-                let serial = format!("emulator-{}", inst.console_port);
-                let _ = Command::new(&adb_exe)
-                    .args(["-s", &serial, "emu", "kill"])
-                    .output();
-            }
-            let _ = inst.child.kill();
-            let _ = inst.child.wait();
-            if let Some(h) = inst.km_handle.take() {
-                let _ = h.join();
-            }
-            self.log(format!(
-                "Stopped Instance #{} (Android {} · emulator-{}).",
-                inst.slot,
-                api_to_android_ver(inst.api_level),
-                inst.console_port
-            ));
+            let logs = self.logs.clone();
+            let slot = inst.slot;
+            let api = inst.api_level;
+            self.log(format!("Stopping Instance #{slot} (emulator-{port})..."));
+            // Shutdown emulator & input bridge off the UI thread so the Launcher stays 120 FPS responsive!
+            std::thread::spawn(move || {
+                if let Some(adb_exe) = adb::find_adb() {
+                    let serial = format!("emulator-{port}");
+                    let _ = Command::new(&adb_exe)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args(["-s", &serial, "emu", "kill"])
+                        .output();
+                }
+                let _ = inst.child.kill();
+                let _ = inst.child.wait();
+                if let Some(h) = inst.km_handle.take() {
+                    let _ = h.join();
+                }
+                if let Ok(mut g) = logs.lock() {
+                    g.push(format!(
+                        "Stopped Instance #{slot} (Android {} · emulator-{port}).",
+                        api_to_android_ver(api)
+                    ));
+                }
+            });
         }
     }
 
@@ -1950,7 +1966,7 @@ impl DroidVmLauncher {
                     );
 
                     row_lbl(ui, "Keymap Preset");
-                    settings_changed |= segmented_control(
+                    if segmented_control(
                         ui,
                         &mut self.keymap_choice,
                         &[
@@ -1958,7 +1974,23 @@ impl DroidVmLauncher {
                             (KeymapChoice::Moba, KeymapChoice::Moba.label()),
                             (KeymapChoice::Action, KeymapChoice::Action.label()),
                         ],
-                    );
+                    ) {
+                        settings_changed = true;
+                        if !self.instances.is_empty()
+                            && let Ok((prof, path)) =
+                                load_or_create_profile(self.keymap_choice.slug())
+                        {
+                            for inst in &self.instances {
+                                if let Ok(mut slot) = inst.km_swap.lock() {
+                                    *slot = Some((prof.clone(), path.clone()));
+                                }
+                            }
+                            self.log(format!(
+                                "Swapped live keymap preset -> '{}'",
+                                self.keymap_choice.label()
+                            ));
+                        }
+                    }
                     ui.end_row();
 
                     row_lbl(ui, "Boot Mode");

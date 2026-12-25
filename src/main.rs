@@ -1,4 +1,5 @@
-//! DroidVM — High-performance Windows Android emulator core in pure Rust.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Valkyr — High-performance Windows Android gaming emulator & WHPX hypervisor in pure Rust.
 //!
 //! Architecture:
 //! - Hardware virtualization via Windows Hypervisor Platform (`WHPX` / `WinHvPlatform.dll`)
@@ -123,6 +124,17 @@ fn run_probe() -> Result<(), String> {
 }
 
 fn main() {
+    // Release builds use `windows_subsystem = "windows"` so double-clicking `valkyr.exe`
+    // opens the Studio GUI with zero black console window. When invoked from a terminal
+    // with CLI flags, re-attach to the parent console so stdout/stderr print normally.
+    if std::env::args_os().len() > 1 {
+        unsafe extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        unsafe {
+            let _ = AttachConsole(u32::MAX);
+        }
+    }
     if let Err(e) = real_main() {
         eprintln!("valkyr error: {e}");
         std::process::exit(1);
@@ -496,6 +508,7 @@ fn real_main() -> Result<(), String> {
             let km_mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(effective_mode as u8));
             let km_hud = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(hud_on));
             let km_reload = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let km_swap = std::sync::Arc::new(std::sync::Mutex::new(None));
             let km_handle = if !headless {
                 let (profile, cfg_path) = keymapper::load_or_create_profile(&effective_keymap)?;
                 println!(
@@ -514,6 +527,7 @@ fn real_main() -> Result<(), String> {
                     mode: km_mode.clone(),
                     hud_enabled: km_hud.clone(),
                     reload_signal: km_reload.clone(),
+                    swap_profile: km_swap,
                     stop: km_stop.clone(),
                 }))
             } else {
