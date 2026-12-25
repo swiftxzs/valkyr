@@ -5,7 +5,7 @@
 //! Enables zero-driver, native Windows `adb connect 127.0.0.1:5555` / `adb shell`
 //! and dynamic Android `qemu-props` configuration straight into Android 14/15.
 
-use super::queue::{collect_readable, write_to_writable};
+use super::queue::{collect_readable, writable_capacity, write_to_writable};
 use super::{DEVICE_ID_VSOCK, VirtQueue, VirtioDevice};
 use crate::memory::GuestMemory;
 use std::collections::{HashMap, VecDeque};
@@ -35,6 +35,10 @@ const OP_CREDIT_UPDATE: u16 = 6;
 const OP_CREDIT_REQUEST: u16 = 7;
 
 const HOST_BUF_ALLOC: u32 = 256 * 1024;
+const MAX_RX_QUEUE_PKTS: usize = 512;
+const MAX_RX_CHUNK_BYTES: usize = 4096;
+const MAX_CTRL_BUF_BYTES: usize = 4096;
+const MAX_TX_PENDING_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct VsockPacket {
@@ -118,6 +122,7 @@ enum PipeService {
     },
     AdbStreaming {
         stream: TcpStream,
+        tx_pending: VecDeque<u8>,
     },
     /// `pipe:QemuMiscPipe` or other control pipes.
     MiscPipe,
@@ -194,7 +199,7 @@ impl VirtioVsock {
         payload: Vec<u8>,
     ) {
         // Bound host RX queue memory under runaway guest traffic.
-        if rx_queue.len() >= 512 {
+        if rx_queue.len() >= MAX_RX_QUEUE_PKTS {
             return;
         }
         rx_queue.push_back(VsockPacket {
@@ -276,14 +281,31 @@ impl VirtioVsock {
                         };
                     }
                 }
-                PipeService::AdbStreaming { stream } => {
+                PipeService::AdbStreaming { stream, tx_pending } => {
+                    // Flush any host-bound TCP bytes that previously returned WouldBlock.
+                    if !flush_tcp_tx(stream, tx_pending) {
+                        Self::enqueue_pkt(
+                            &mut self.rx_queue,
+                            *key,
+                            OP_RST,
+                            0,
+                            conn.fwd_cnt,
+                            Vec::new(),
+                        );
+                        closed_keys.push(*key);
+                        continue;
+                    }
+                    // Never read off the host TCP socket if rx_queue is full, or bytes would be lost!
+                    if self.rx_queue.len() >= MAX_RX_QUEUE_PKTS {
+                        continue;
+                    }
                     let avail_credit = conn
                         .peer_buf_alloc
                         .saturating_sub(conn.tx_cnt.wrapping_sub(conn.peer_fwd_cnt));
                     if avail_credit == 0 {
                         continue;
                     }
-                    let mut buf = vec![0u8; (avail_credit as usize).min(16 * 1024)];
+                    let mut buf = vec![0u8; (avail_credit as usize).min(MAX_RX_CHUNK_BYTES)];
                     match stream.read(&mut buf) {
                         Ok(0) => {
                             Self::enqueue_pkt(
@@ -369,7 +391,10 @@ impl VirtioVsock {
                     if let PipeService::HostAdbConnecting { stream } = &conn.service
                         && let Ok(cloned) = stream.try_clone()
                     {
-                        conn.service = PipeService::AdbStreaming { stream: cloned };
+                        conn.service = PipeService::AdbStreaming {
+                            stream: cloned,
+                            tx_pending: VecDeque::new(),
+                        };
                     }
                 } else {
                     Self::enqueue_pkt(&mut self.rx_queue, key, OP_RST, 0, 0, Vec::new());
@@ -432,19 +457,63 @@ impl VirtioVsock {
 
     fn drain_rx_to_guest(&mut self, queue: &mut VirtQueue, mem: &mut GuestMemory) -> bool {
         let mut delivered = false;
-        while let Some(pkt) = self.rx_queue.front() {
+        while !self.rx_queue.is_empty() {
             let Some(head) = queue.pop_avail(mem) else {
                 break;
             };
-            let encoded = pkt.encode();
             let chain = queue.read_chain(head, mem);
-            let written = write_to_writable(&chain, &encoded, mem);
-            queue.push_used(head, written, mem);
-            self.rx_queue.pop_front();
-            delivered = true;
+            let cap = writable_capacity(&chain);
+            if cap < HDR_LEN {
+                // Buffer too small to hold even a vsock header: return unused without losing packet.
+                queue.push_used(head, 0, mem);
+                delivered = true;
+                continue;
+            }
+            let front = self.rx_queue.front_mut().unwrap();
+            let max_payload = cap - HDR_LEN;
+            if front.op == OP_RW && front.payload.len() > max_payload {
+                if max_payload == 0 {
+                    queue.push_used(head, 0, mem);
+                    delivered = true;
+                    continue;
+                }
+                let remainder = front.payload.split_off(max_payload);
+                let encoded = front.encode();
+                front.payload = remainder;
+                let written = write_to_writable(&chain, &encoded, mem);
+                queue.push_used(head, written, mem);
+                delivered = true;
+            } else {
+                let encoded = front.encode();
+                let written = write_to_writable(&chain, &encoded, mem);
+                queue.push_used(head, written, mem);
+                self.rx_queue.pop_front();
+                delivered = true;
+            }
         }
         delivered
     }
+}
+
+/// Non-blocking drain of `tx_pending` into `stream`. Returns `false` only on fatal socket error/EOF.
+fn flush_tcp_tx(stream: &mut TcpStream, tx_pending: &mut VecDeque<u8>) -> bool {
+    while !tx_pending.is_empty() {
+        let (front, _) = tx_pending.as_slices();
+        if front.is_empty() {
+            tx_pending.make_contiguous();
+            continue;
+        }
+        match stream.write(front) {
+            Ok(0) => return false,
+            Ok(n) => {
+                tx_pending.drain(..n);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn handle_conn_data(
@@ -457,6 +526,10 @@ fn handle_conn_data(
     let key = conn.key;
     match &mut conn.service {
         PipeService::Handshake(buf) => {
+            if buf.len().saturating_add(data.len()) > MAX_CTRL_BUF_BYTES {
+                VirtioVsock::enqueue_pkt(rx, key, OP_RST, 0, conn.fwd_cnt, Vec::new());
+                return true;
+            }
             buf.extend_from_slice(data);
             if let Some(nul) = buf.iter().position(|&b| b == 0) {
                 let svc = String::from_utf8_lossy(&buf[..nul]).into_owned();
@@ -488,6 +561,10 @@ fn handle_conn_data(
             false
         }
         PipeService::BootProperties(buf) => {
+            if buf.len().saturating_add(data.len()) > MAX_CTRL_BUF_BYTES {
+                VirtioVsock::enqueue_pkt(rx, key, OP_RST, 0, conn.fwd_cnt, Vec::new());
+                return true;
+            }
             buf.extend_from_slice(data);
             // `qemu-props` sends `"0004list"` (or `"list"`).
             if buf.windows(4).any(|w| w == b"list") {
@@ -507,6 +584,10 @@ fn handle_conn_data(
             false
         }
         PipeService::AdbWaitingAccept(buf) => {
+            if buf.len().saturating_add(data.len()) > MAX_CTRL_BUF_BYTES {
+                VirtioVsock::enqueue_pkt(rx, key, OP_RST, 0, conn.fwd_cnt, Vec::new());
+                return true;
+            }
             buf.extend_from_slice(data);
             if buf.windows(6).any(|w| w == b"accept") {
                 if let Some(stream) = pending_tcp.pop_front() {
@@ -524,27 +605,41 @@ fn handle_conn_data(
         }
         PipeService::AdbWaitingHostTcp | PipeService::HostAdbConnecting { .. } => false,
         PipeService::AdbWaitingStart { stream, buf } => {
+            if buf.len().saturating_add(data.len()) > MAX_CTRL_BUF_BYTES {
+                VirtioVsock::enqueue_pkt(rx, key, OP_RST, 0, conn.fwd_cnt, Vec::new());
+                return true;
+            }
             buf.extend_from_slice(data);
             if let Some(pos) = buf.windows(5).position(|w| w == b"start") {
                 let extra = buf[pos + 5..].to_vec();
-                let mut owned = stream.try_clone().ok();
-                if let Some(ref mut s) = owned
-                    && !extra.is_empty()
-                {
-                    let _ = s.write_all(&extra);
-                }
-                if let Some(s) = owned {
-                    conn.service = PipeService::AdbStreaming { stream: s };
+                let owned = stream.try_clone().ok();
+                if let Some(mut s) = owned {
+                    let mut tx_pending: VecDeque<u8> = extra.into();
+                    if !flush_tcp_tx(&mut s, &mut tx_pending) {
+                        VirtioVsock::enqueue_pkt(rx, key, OP_RST, 0, conn.fwd_cnt, Vec::new());
+                        return true;
+                    }
+                    conn.service = PipeService::AdbStreaming {
+                        stream: s,
+                        tx_pending,
+                    };
                 } else {
                     return true;
                 }
             }
             false
         }
-        PipeService::AdbStreaming { stream } => {
-            if !data.is_empty() && stream.write_all(data).is_err() {
-                VirtioVsock::enqueue_pkt(rx, key, OP_RST, 0, conn.fwd_cnt, Vec::new());
-                return true;
+        PipeService::AdbStreaming { stream, tx_pending } => {
+            if !data.is_empty() {
+                if tx_pending.len().saturating_add(data.len()) > MAX_TX_PENDING_BYTES {
+                    VirtioVsock::enqueue_pkt(rx, key, OP_RST, 0, conn.fwd_cnt, Vec::new());
+                    return true;
+                }
+                tx_pending.extend(data);
+                if !flush_tcp_tx(stream, tx_pending) {
+                    VirtioVsock::enqueue_pkt(rx, key, OP_RST, 0, conn.fwd_cnt, Vec::new());
+                    return true;
+                }
             }
             false
         }

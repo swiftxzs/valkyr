@@ -13,6 +13,7 @@
 use crate::adb;
 use crate::images::valkyr_data_dir;
 use crate::overlay::{HudState, spawn_hud_overlay};
+use crate::taskbar;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -24,14 +25,18 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SetCursorPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GW_OWNER, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT,
+    MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetCursorPos, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// Live-switchable input mode for a running Android instance.
@@ -90,8 +95,8 @@ struct HookShared {
     cursor_lock: AtomicBool,
     lmb_down: AtomicBool,
     rmb_down: AtomicBool,
-    /// Bitmask of Win32 VK codes (0..=255) intercepted in Joystick mode (WASD + profile taps).
-    joystick_vks: Mutex<[u64; 4]>,
+    /// Lock-free bitmask of Win32 VK codes (0..=255) intercepted in Joystick mode (WASD + profile taps).
+    joystick_vks: [AtomicU64; 4],
 }
 
 static HOOK_SHARED: OnceLock<HookShared> = OnceLock::new();
@@ -103,11 +108,16 @@ fn hook_shared() -> &'static HookShared {
         cursor_lock: AtomicBool::new(false),
         lmb_down: AtomicBool::new(false),
         rmb_down: AtomicBool::new(false),
-        joystick_vks: Mutex::new([0; 4]),
+        joystick_vks: [
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ],
     })
 }
 
-fn update_joystick_vk_mask(profile: &KeymapProfile) {
+fn compute_joystick_vk_mask(profile: &KeymapProfile) -> [u64; 4] {
     let mut mask = [0u64; 4];
     for vk in [0x57i32, 0x41, 0x53, 0x44] {
         set_vk_bit(&mut mask, vk);
@@ -124,9 +134,24 @@ fn update_joystick_vk_mask(profile: &KeymapProfile) {
             set_vk_bit(&mut mask, tap.vk);
         }
     }
-    if let Ok(mut g) = hook_shared().joystick_vks.lock() {
-        *g = mask;
+    mask
+}
+
+fn publish_joystick_vk_mask(mask: &[u64; 4]) {
+    let shared = hook_shared();
+    for (slot, &bits) in shared.joystick_vks.iter().zip(mask.iter()) {
+        slot.store(bits, Ordering::Relaxed);
     }
+}
+
+fn load_joystick_vk_mask() -> [u64; 4] {
+    let shared = hook_shared();
+    [
+        shared.joystick_vks[0].load(Ordering::Relaxed),
+        shared.joystick_vks[1].load(Ordering::Relaxed),
+        shared.joystick_vks[2].load(Ordering::Relaxed),
+        shared.joystick_vks[3].load(Ordering::Relaxed),
+    ]
 }
 
 fn set_vk_bit(mask: &mut [u64; 4], vk: i32) {
@@ -310,11 +335,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 && mode == InputMode::Joystick
             {
                 let cursor_lock = shared.cursor_lock.load(Ordering::Relaxed);
-                let mask = shared
-                    .joystick_vks
-                    .try_lock()
-                    .map(|g| *g)
-                    .unwrap_or([0; 4]);
+                let mask = load_joystick_vk_mask();
                 if should_swallow_key(mode, vk, cursor_lock, &mask) {
                     return LRESULT(1);
                 }
@@ -327,17 +348,24 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let shared = hook_shared();
+        let msg = wparam.0 as u32;
+        // Always clear mouse-button state on button-up even if cursor-lock/focus just released,
+        // so `lmb_down`/`rmb_down` can never stay stuck true.
+        if msg == WM_LBUTTONUP {
+            shared.lmb_down.store(false, Ordering::Release);
+        } else if msg == WM_RBUTTONUP {
+            shared.rmb_down.store(false, Ordering::Release);
+        }
         if shared.focused_port.load(Ordering::Relaxed) != 0
             && shared.cursor_lock.load(Ordering::Relaxed)
             && InputMode::from_u8(shared.mode.load(Ordering::Relaxed)) == InputMode::Joystick
         {
-            match wparam.0 as u32 {
+            match msg {
                 WM_LBUTTONDOWN => {
                     shared.lmb_down.store(true, Ordering::Release);
                     return LRESULT(1);
                 }
                 WM_LBUTTONUP => {
-                    shared.lmb_down.store(false, Ordering::Release);
                     return LRESULT(1);
                 }
                 WM_RBUTTONDOWN => {
@@ -345,7 +373,6 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     return LRESULT(1);
                 }
                 WM_RBUTTONUP => {
-                    shared.rmb_down.store(false, Ordering::Release);
                     return LRESULT(1);
                 }
                 _ => {}
@@ -362,6 +389,7 @@ struct SharedHookGuard;
 struct HookThreadSlot {
     refs: usize,
     tid: Arc<AtomicU32>,
+    shutdown: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -373,13 +401,16 @@ impl SharedHookGuard {
             Mutex::new(HookThreadSlot {
                 refs: 0,
                 tid: Arc::new(AtomicU32::new(0)),
+                shutdown: Arc::new(AtomicBool::new(false)),
                 handle: None,
             })
         });
         if let Ok(mut slot) = m.lock() {
             if slot.refs == 0 {
                 let tid = Arc::new(AtomicU32::new(0));
+                let shutdown = Arc::new(AtomicBool::new(false));
                 let tid_cl = tid.clone();
+                let shutdown_cl = shutdown.clone();
                 let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
                 let handle = std::thread::Builder::new()
                     .name("valkyr-input-hooks".into())
@@ -391,6 +422,10 @@ impl SharedHookGuard {
                         let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
                         tid_cl.store(my_tid, Ordering::Release);
 
+                        if shutdown_cl.load(Ordering::Acquire) {
+                            let _ = ready_tx.send(());
+                            return;
+                        }
                         let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok();
                         let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0).ok();
                         let _ = ready_tx.send(());
@@ -399,7 +434,9 @@ impl SharedHookGuard {
                         }
                         let mut msg = MSG::default();
                         // Check `.0 > 0` (NOT `.as_bool()`) because GetMessageW returns -1 on error!
-                        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+                        while !shutdown_cl.load(Ordering::Acquire)
+                            && GetMessageW(&mut msg, None, 0, 0).0 > 0
+                        {}
                         if let Some(h) = kb {
                             let _ = UnhookWindowsHookEx(h);
                         }
@@ -412,6 +449,7 @@ impl SharedHookGuard {
                     let _ = ready_rx.recv_timeout(Duration::from_millis(500));
                 }
                 slot.tid = tid;
+                slot.shutdown = shutdown;
                 slot.handle = handle;
             }
             slot.refs += 1;
@@ -429,9 +467,20 @@ impl Drop for SharedHookGuard {
             if slot.refs == 0 {
                 hook_shared().focused_port.store(0, Ordering::Release);
                 hook_shared().cursor_lock.store(false, Ordering::Release);
-                let tid = slot.tid.load(Ordering::Acquire);
+                hook_shared().lmb_down.store(false, Ordering::Release);
+                hook_shared().rmb_down.store(false, Ordering::Release);
+                slot.shutdown.store(true, Ordering::Release);
+                // Wait briefly for `tid` in case `acquire()` timed out before the thread started.
+                let mut tid = slot.tid.load(Ordering::Acquire);
+                for _ in 0..20 {
+                    if tid != 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    tid = slot.tid.load(Ordering::Acquire);
+                }
                 if tid != 0 {
-                    for _ in 0..5 {
+                    for _ in 0..10 {
                         if unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok()
                         {
                             break;
@@ -816,17 +865,28 @@ fn is_key_down(vk: i32) -> bool {
 
 struct FocusInfo {
     rect: RECT,
+    client_rect: RECT,
+    dpi: u32,
+    /// Clamped recenter point inside both the emulator client rect and its monitor's visible area.
     cx: i32,
     cy: i32,
+    client_w: i32,
+    client_h: i32,
     landscape: bool,
 }
 
 /// Detect whether the target Android Emulator window is currently focused.
-/// Strictly excludes our own Valkyr Launcher PID and browser windows so typing
-/// in the Launcher or GitHub is NEVER hijacked!
+/// Verifies the owning process executable (`qemu-system-x86_64.exe` / `emulator.exe` / `crosvm.exe`)
+/// and unowned top-level status so browsers, editors, or terminals are NEVER hijacked!
 fn focused_emulator_info(console_port: u16, expected_pid: Option<u32>) -> Option<FocusInfo> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
+        return None;
+    }
+    if unsafe { GetWindow(hwnd, GW_OWNER) }
+        .map(|h| !h.0.is_null())
+        .unwrap_or(false)
+    {
         return None;
     }
     let mut fg_pid: u32 = 0;
@@ -836,32 +896,72 @@ fn focused_emulator_info(console_port: u16, expected_pid: Option<u32>) -> Option
     if fg_pid == std::process::id() {
         return None;
     }
+    let is_emu_proc = expected_pid.is_some_and(|p| p == fg_pid) || taskbar::is_emulator_process(fg_pid);
+    if !is_emu_proc {
+        return None;
+    }
     let mut title = [0u16; 256];
     let len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
     let s = String::from_utf16_lossy(&title[..len]);
 
     let port_suffix = format!(":{console_port}");
-    let is_match = if let Some(pid) = expected_pid {
-        fg_pid == pid || (s.contains("Android Emulator") && s.contains(&port_suffix))
-    } else {
-        s.contains("Android Emulator") && (s.contains(&port_suffix) || console_port == 5554)
-    };
+    let is_match = expected_pid.is_some_and(|p| p == fg_pid)
+        || (s.contains("Android Emulator") && s.contains(&port_suffix));
     if !is_match {
         return None;
     }
     let mut rc = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
-        let w = rc.right - rc.left;
-        let h = rc.bottom - rc.top;
-        Some(FocusInfo {
-            rect: rc,
-            cx: (rc.left + rc.right) / 2,
-            cy: (rc.top + rc.bottom) / 2,
-            landscape: w > h,
-        })
-    } else {
-        None
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+        return None;
     }
+    let dpi = unsafe {
+        let d = GetDpiForWindow(hwnd);
+        if d == 0 { 96 } else { d }
+    };
+    let client_rect = unsafe {
+        let mut cr = RECT::default();
+        let mut tl = POINT { x: 0, y: 0 };
+        if GetClientRect(hwnd, &mut cr).is_ok() && ClientToScreen(hwnd, &mut tl).as_bool() {
+            RECT {
+                left: tl.x,
+                top: tl.y,
+                right: tl.x + (cr.right - cr.left),
+                bottom: tl.y + (cr.bottom - cr.top),
+            }
+        } else {
+            rc
+        }
+    };
+    let cw = (client_rect.right - client_rect.left).max(1);
+    let ch = (client_rect.bottom - client_rect.top).max(1);
+
+    // Clamp cursor recenter point inside the visible monitor bounds so partially offscreen
+    // windows never cause SetCursorPos clamping -> runaway continuous camera spin!
+    let mut cx = (client_rect.left + client_rect.right) / 2;
+    let mut cy = (client_rect.top + client_rect.bottom) / 2;
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let m = mi.rcMonitor;
+            cx = cx.clamp(m.left + 8, (m.right - 8).max(m.left + 8));
+            cy = cy.clamp(m.top + 8, (m.bottom - 8).max(m.top + 8));
+        }
+    }
+
+    Some(FocusInfo {
+        rect: rc,
+        client_rect,
+        dpi,
+        cx,
+        cy,
+        client_w: cw,
+        client_h: ch,
+        landscape: cw > ch,
+    })
 }
 
 /// Dynamic multi-touch slot allocator for slots `2..=9` (slots 0 & 1 reserved for WASD & Mouse-Look).
@@ -1001,20 +1101,41 @@ impl ConsoleTouchClient {
 
     fn send_line(&mut self, cmd: &str) -> bool {
         self.drain_replies();
-        self.stream.write_all(cmd.as_bytes()).is_ok() && self.stream.flush().is_ok()
+        // Because `rx_drain` shares the underlying Winsock socket in non-blocking mode,
+        // retry transient `WouldBlock`/`Interrupted` writes up to a short bounded deadline.
+        let bytes = cmd.as_bytes();
+        let mut written = 0usize;
+        let deadline = Instant::now() + Duration::from_millis(80);
+        while written < bytes.len() {
+            match self.stream.write(&bytes[written..]) {
+                Ok(0) => return false,
+                Ok(n) => written += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    self.drain_replies();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// Map normalized visual screen coords `(nx, ny)` in `[0..1]` to evdev `0..=32767`.
-    fn norm_to_evdev(nx: f32, ny: f32, landscape: bool) -> (i32, i32) {
-        let (px, py) = if landscape { (ny, 1.0 - nx) } else { (nx, ny) };
+    /// Only rotates 90° when visual orientation (`visual_landscape`) differs from the AVD's
+    /// native framebuffer orientation (`native_landscape`)!
+    fn norm_to_evdev(nx: f32, ny: f32, rotated_90: bool) -> (i32, i32) {
+        let (px, py) = if rotated_90 { (ny, 1.0 - nx) } else { (nx, ny) };
         (
             (px.clamp(0.0, 1.0) * EVDEV_MAX).round() as i32,
             (py.clamp(0.0, 1.0) * EVDEV_MAX).round() as i32,
         )
     }
 
-    fn finger_down(&mut self, slot: u8, nx: f32, ny: f32, landscape: bool) -> bool {
-        let (x, y) = Self::norm_to_evdev(nx, ny, landscape);
+    fn finger_down(&mut self, slot: u8, nx: f32, ny: f32, rotated_90: bool) -> bool {
+        let (x, y) = Self::norm_to_evdev(nx, ny, rotated_90);
         let tid = self.next_tracking_id;
         self.next_tracking_id = self.next_tracking_id.wrapping_add(1).max(100);
         let was_empty = self.active_slots == 0;
@@ -1037,8 +1158,8 @@ impl ConsoleTouchClient {
         self.send_line(&cmd)
     }
 
-    fn finger_move(&mut self, slot: u8, nx: f32, ny: f32, landscape: bool) -> bool {
-        let (x, y) = Self::norm_to_evdev(nx, ny, landscape);
+    fn finger_move(&mut self, slot: u8, nx: f32, ny: f32, rotated_90: bool) -> bool {
+        let (x, y) = Self::norm_to_evdev(nx, ny, rotated_90);
         let cmd = format!(
             "event send {EV_ABS}:{ABS_MT_SLOT}:{slot} {EV_ABS}:{ABS_MT_POSITION_X}:{x} \
              {EV_ABS}:{ABS_MT_POSITION_Y}:{y} {EV_SYN}:{SYN_REPORT}:0\n"
@@ -1062,22 +1183,22 @@ impl ConsoleTouchClient {
         };
         self.send_line(&cmd)
     }
-    fn swipe(&mut self, slot: u8, x0: f32, y0: f32, x1: f32, y1: f32, landscape: bool) -> bool {
-        if !self.finger_down(slot, x0, y0, landscape) {
-            return false;
-        }
-        // Crisp 3-step 24ms flick swipe for runner games (Subway Surfers, Temple Run)!
-        for step in 1..=3 {
-            std::thread::sleep(Duration::from_millis(8));
-            let t = step as f32 / 3.0;
-            let nx = x0 + (x1 - x0) * t;
-            let ny = y0 + (y1 - y0) * t;
-            if !self.finger_move(slot, nx, ny, landscape) {
-                return false;
-            }
-        }
-        self.finger_up(slot)
-    }
+}
+
+/// Public helper for testing visual-to-evdev coordinate mapping across native Landscape & Portrait AVDs.
+#[cfg(test)]
+pub fn map_visual_to_evdev(nx: f32, ny: f32, native_landscape: bool, visual_landscape: bool) -> (i32, i32) {
+    ConsoleTouchClient::norm_to_evdev(nx, ny, native_landscape != visual_landscape)
+}
+
+/// Non-blocking 3-step flick swipe state for Runner games (never stalls the 125 Hz loop).
+struct ActiveSwipe {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    step: u8,
+    rotated_90: bool,
 }
 
 pub struct InputBridgeConfig {
@@ -1085,6 +1206,8 @@ pub struct InputBridgeConfig {
     pub cfg_path: PathBuf,
     pub console_port: u16,
     pub emulator_pid: Option<u32>,
+    pub native_landscape: bool,
+    pub live_landscape: Arc<AtomicBool>,
     pub mode: Arc<AtomicU8>,
     pub hud_enabled: Arc<AtomicBool>,
     pub reload_signal: Arc<AtomicBool>,
@@ -1142,6 +1265,8 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
     let mut cfg_path = cfg.cfg_path;
     let console_port = cfg.console_port;
     let emulator_pid = cfg.emulator_pid;
+    let native_landscape = cfg.native_landscape;
+    let live_landscape = cfg.live_landscape;
     let shared_mode = cfg.mode;
     let hud_enabled = cfg.hud_enabled;
     let reload_signal = cfg.reload_signal;
@@ -1152,9 +1277,10 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
     let mut client = None;
     while !stop.load(Ordering::Acquire) {
         if branded_hwnd == 0
-            && let Some(hwnd) = crate::taskbar::find_emulator_hwnd(console_port)
-            && crate::taskbar::apply_to_window(hwnd, true)
+            && let Some(hwnd) = taskbar::find_emulator_hwnd(console_port)
+            && taskbar::apply_to_window(hwnd, true)
         {
+            taskbar::fit_emulator_window_in_work_area(hwnd);
             branded_hwnd = hwnd.0 as isize;
         }
         if let Some(c) = ConsoleTouchClient::connect(console_port) {
@@ -1169,8 +1295,8 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
 
     let init_mode = InputMode::from_u8(shared_mode.load(Ordering::Acquire));
     let kb_sync_gen = Arc::new(AtomicU64::new(0));
-    update_joystick_vk_mask(&profile);
-    hook_shared().mode.store(init_mode as u8, Ordering::Release);
+    let rotate_busy = Arc::new(AtomicBool::new(false));
+    let mut local_vk_mask = compute_joystick_vk_mask(&profile);
     sync_android_hard_kb_setting(
         console_port,
         stop.clone(),
@@ -1201,6 +1327,7 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
     let mut prev_swipe_s = false;
     let mut prev_swipe_a = false;
     let mut prev_swipe_d = false;
+    let mut active_swipe: Option<ActiveSwipe> = None;
 
     let mut joy_active = false;
     let mut last_joy_pos = (profile.joystick.cx, profile.joystick.cy);
@@ -1210,8 +1337,20 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
     let mut rmb_aim_slot: Option<u8> = None;
     let mut tap_slots = TapSlotPool::new();
     let mut last_hud_rect = RECT::default();
+    let mut last_hud_client = RECT::default();
+    let mut last_hud_dpi: u32 = 96;
     let mut hud_ver: u64 = 1;
+    let mut hud_content_ver: u64 = 1;
     let mut brand_tick: u32 = 0;
+
+    let try_reconnect = |client: &mut ConsoleTouchClient| -> bool {
+        if let Some(reconn) = ConsoleTouchClient::connect(console_port) {
+            *client = reconn;
+            true
+        } else {
+            false
+        }
+    };
 
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(8)); // ~125 Hz poll
@@ -1220,10 +1359,13 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
         brand_tick = brand_tick.wrapping_add(1);
         if ((branded_hwnd == 0 && brand_tick.is_multiple_of(16))
             || brand_tick.is_multiple_of(250))
-            && let Some(hwnd) = crate::taskbar::find_emulator_hwnd(console_port)
+            && let Some(hwnd) = taskbar::find_emulator_hwnd(console_port)
         {
             let raw = hwnd.0 as isize;
-            if raw != branded_hwnd && crate::taskbar::apply_to_window(hwnd, true) {
+            if raw != branded_hwnd && taskbar::apply_to_window(hwnd, true) {
+                if branded_hwnd == 0 {
+                    taskbar::fit_emulator_window_in_work_area(hwnd);
+                }
                 branded_hwnd = raw;
             }
         }
@@ -1231,29 +1373,43 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
         let focus_opt = focused_emulator_info(console_port, emulator_pid);
         let is_focused = focus_opt.is_some();
 
-        // Update shared focused port without clobbering another active instance!
+        // Publish hook state ONLY while THIS instance owns focus (never clobber sibling instances!).
         if is_focused {
-            hook_shared()
-                .focused_port
-                .store(console_port as u32, Ordering::Relaxed);
+            publish_joystick_vk_mask(&local_vk_mask);
             hook_shared().mode.store(active_mode as u8, Ordering::Relaxed);
             hook_shared()
                 .cursor_lock
                 .store(cursor_lock, Ordering::Relaxed);
-        } else {
-            let _ = hook_shared().focused_port.compare_exchange(
+            hook_shared()
+                .focused_port
+                .store(console_port as u32, Ordering::Release);
+        } else if hook_shared()
+            .focused_port
+            .compare_exchange(
                 console_port as u32,
                 0,
+                Ordering::AcqRel,
                 Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+            )
+            .is_ok()
+        {
+            hook_shared().cursor_lock.store(false, Ordering::Release);
+            hook_shared().lmb_down.store(false, Ordering::Release);
+            hook_shared().rmb_down.store(false, Ordering::Release);
         }
 
         // 1. Live mode switch from Valkyr Launcher UI
         let requested_mode = InputMode::from_u8(shared_mode.load(Ordering::Acquire));
         if requested_mode != active_mode {
             cursor_lock = false;
-            hook_shared().cursor_lock.store(false, Ordering::Release);
+            if is_focused {
+                hook_shared().cursor_lock.store(false, Ordering::Release);
+                hook_shared().lmb_down.store(false, Ordering::Release);
+                hook_shared().rmb_down.store(false, Ordering::Release);
+            }
+            if active_swipe.take().is_some() {
+                let _ = client.finger_up(0);
+            }
             release_all(
                 &mut client,
                 &mut joy_active,
@@ -1263,13 +1419,16 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 &mut tap_slots,
             );
             active_mode = requested_mode;
-            hook_shared().mode.store(active_mode as u8, Ordering::Release);
+            if is_focused {
+                hook_shared().mode.store(active_mode as u8, Ordering::Release);
+            }
             sync_android_hard_kb_setting(
                 console_port,
                 stop.clone(),
                 kb_sync_gen.clone(),
                 active_mode == InputMode::External,
             );
+            hud_content_ver += 1;
             hud_ver += 1;
             println!("[input-bridge:{console_port}] Mode -> {}", active_mode.label());
         }
@@ -1278,6 +1437,9 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
         if let Ok(mut pending_swap) = swap_profile.lock()
             && let Some((new_prof, new_path)) = pending_swap.take()
         {
+            if active_swipe.take().is_some() {
+                let _ = client.finger_up(0);
+            }
             release_all(
                 &mut client,
                 &mut joy_active,
@@ -1288,7 +1450,11 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             );
             profile = new_prof;
             cfg_path = new_path;
-            update_joystick_vk_mask(&profile);
+            local_vk_mask = compute_joystick_vk_mask(&profile);
+            if is_focused {
+                publish_joystick_vk_mask(&local_vk_mask);
+            }
+            hud_content_ver += 1;
             hud_ver += 1;
             println!(
                 "[input-bridge:{console_port}] Swapped live preset -> '{}' ({} buttons)",
@@ -1299,6 +1465,9 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
 
         // 2b. Instant hot-reload triggered by clicking "Save Profile" in Keymap Studio!
         if reload_signal.swap(false, Ordering::AcqRel) {
+            if active_swipe.take().is_some() {
+                let _ = client.finger_up(0);
+            }
             release_all(
                 &mut client,
                 &mut joy_active,
@@ -1309,7 +1478,11 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             );
             if let Ok(txt) = fs::read_to_string(&cfg_path) {
                 profile = KeymapProfile::parse(&profile.name, &txt);
-                update_joystick_vk_mask(&profile);
+                local_vk_mask = compute_joystick_vk_mask(&profile);
+                if is_focused {
+                    publish_joystick_vk_mask(&local_vk_mask);
+                }
+                hud_content_ver += 1;
                 hud_ver += 1;
                 println!(
                     "[input-bridge:{console_port}] Live-reloaded '{}' ({} buttons) from Keymap Studio",
@@ -1326,6 +1499,11 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             if f8 && !prev_f8 {
                 cursor_lock = false;
                 hook_shared().cursor_lock.store(false, Ordering::Release);
+                hook_shared().lmb_down.store(false, Ordering::Release);
+                hook_shared().rmb_down.store(false, Ordering::Release);
+                if active_swipe.take().is_some() {
+                    let _ = client.finger_up(0);
+                }
                 release_all(
                     &mut client,
                     &mut joy_active,
@@ -1343,6 +1521,7 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                     kb_sync_gen.clone(),
                     active_mode == InputMode::External,
                 );
+                hud_content_ver += 1;
                 hud_ver += 1;
                 println!("[input-bridge:{console_port}] F8 -> Mode: {}", active_mode.label());
             }
@@ -1351,6 +1530,9 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             // F9 (0x78): hot-reload `.cfg` file from disk
             let f9 = is_key_down(0x78);
             if f9 && !prev_f9 {
+                if active_swipe.take().is_some() {
+                    let _ = client.finger_up(0);
+                }
                 release_all(
                     &mut client,
                     &mut joy_active,
@@ -1361,7 +1543,9 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 );
                 if let Ok(txt) = fs::read_to_string(&cfg_path) {
                     profile = KeymapProfile::parse(&profile.name, &txt);
-                    update_joystick_vk_mask(&profile);
+                    local_vk_mask = compute_joystick_vk_mask(&profile);
+                    publish_joystick_vk_mask(&local_vk_mask);
+                    hud_content_ver += 1;
                     hud_ver += 1;
                     println!(
                         "[input-bridge:{console_port}] F9 hot-reloaded '{}' ({} buttons)",
@@ -1377,6 +1561,7 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             if f10 && !prev_f10 {
                 let next = !hud_enabled.load(Ordering::Acquire);
                 hud_enabled.store(next, Ordering::Release);
+                hud_content_ver += 1;
                 hud_ver += 1;
                 println!(
                     "[input-bridge:{console_port}] F10 -> HUD Overlay {}",
@@ -1385,13 +1570,17 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             }
             prev_f10 = f10;
 
-            // F11 (0x7A): live rotate Android between Portrait and Landscape!
+            // F11 (0x7A): live rotate Android between Portrait and Landscape (guarded against races)!
             let f11 = is_key_down(0x7A);
-            if f11 && !prev_f11 {
+            if f11 && !prev_f11 && !rotate_busy.swap(true, Ordering::AcqRel) {
                 let next_land = focus_opt.as_ref().is_none_or(|f| !f.landscape);
+                live_landscape.store(next_land, Ordering::Release);
+                let busy = rotate_busy.clone();
                 std::thread::spawn(move || {
                     let _ = adb::set_live_orientation(console_port, next_land);
+                    busy.store(false, Ordering::Release);
                 });
+                hud_content_ver += 1;
                 hud_ver += 1;
                 println!(
                     "[input-bridge:{console_port}] F11 -> Rotate to {}",
@@ -1419,6 +1608,7 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                         let _ = client.finger_up(s);
                     }
                 }
+                hud_content_ver += 1;
                 hud_ver += 1;
                 println!(
                     "[input-bridge:{console_port}] ~ -> FPS Cursor-Lock {}",
@@ -1431,6 +1621,8 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             if cursor_lock && is_key_down(0x1B) {
                 cursor_lock = false;
                 hook_shared().cursor_lock.store(false, Ordering::Release);
+                hook_shared().lmb_down.store(false, Ordering::Release);
+                hook_shared().rmb_down.store(false, Ordering::Release);
                 if look_active {
                     let _ = client.finger_up(1);
                     look_active = false;
@@ -1441,20 +1633,36 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 if let Some(s) = rmb_aim_slot.take() {
                     let _ = client.finger_up(s);
                 }
+                hud_content_ver += 1;
                 hud_ver += 1;
             }
         }
 
-        // Sync transparent HUD overlay state
+        // Sync transparent HUD overlay state (only bumps `hud_content_ver` on size/DPI/content changes)
         let show_hud = is_focused && hud_enabled.load(Ordering::Acquire);
-        if let Some(ref f) = focus_opt
-            && (f.rect.left != last_hud_rect.left
+        if let Some(ref f) = focus_opt {
+            let size_changed = (f.rect.right - f.rect.left) != (last_hud_rect.right - last_hud_rect.left)
+                || (f.rect.bottom - f.rect.top) != (last_hud_rect.bottom - last_hud_rect.top)
+                || (f.client_rect.right - f.client_rect.left)
+                    != (last_hud_client.right - last_hud_client.left)
+                || (f.client_rect.bottom - f.client_rect.top)
+                    != (last_hud_client.bottom - last_hud_client.top)
+                || f.dpi != last_hud_dpi;
+            let pos_changed = f.rect.left != last_hud_rect.left
                 || f.rect.top != last_hud_rect.top
-                || f.rect.right != last_hud_rect.right
-                || f.rect.bottom != last_hud_rect.bottom)
-        {
-            last_hud_rect = f.rect;
-            hud_ver += 1;
+                || f.client_rect.left != last_hud_client.left
+                || f.client_rect.top != last_hud_client.top;
+            if size_changed {
+                last_hud_rect = f.rect;
+                last_hud_client = f.client_rect;
+                last_hud_dpi = f.dpi;
+                hud_content_ver += 1;
+                hud_ver += 1;
+            } else if pos_changed {
+                last_hud_rect = f.rect;
+                last_hud_client = f.client_rect;
+                hud_ver += 1;
+            }
         }
         if let Ok(mut hs) = hud_state.lock()
             && (hs.visible != show_hud || hs.version != hud_ver)
@@ -1462,10 +1670,13 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             hs.visible = show_hud;
             if let Some(ref f) = focus_opt {
                 hs.target_rect = f.rect;
+                hs.client_rect = f.client_rect;
+                hs.dpi = f.dpi;
             }
             hs.mode = active_mode;
             hs.cursor_lock = cursor_lock;
             hs.profile = profile.clone();
+            hs.content_version = hud_content_ver;
             hs.version = hud_ver;
         }
 
@@ -1473,6 +1684,11 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             if cursor_lock {
                 cursor_lock = false;
                 hook_shared().cursor_lock.store(false, Ordering::Release);
+                hook_shared().lmb_down.store(false, Ordering::Release);
+                hook_shared().rmb_down.store(false, Ordering::Release);
+            }
+            if active_swipe.take().is_some() {
+                let _ = client.finger_up(0);
             }
             release_all(
                 &mut client,
@@ -1493,29 +1709,60 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             continue;
         }
 
-        // --- Joystick Mode: 1. WASD (Instant Flick Swipes in `runner` preset, or Analog Joystick) ---
+        // Only rotate evdev coordinates 90° when visual orientation differs from native framebuffer!
+        let rotated_90 = focus.landscape != native_landscape;
+        let aspect = (focus.client_w as f32 / focus.client_h.max(1) as f32).clamp(0.4, 2.5);
+
+        // --- Joystick Mode: 1. WASD (Non-blocking Flick Swipes in `runner` preset, or Analog Joystick) ---
         if profile.name.eq_ignore_ascii_case("runner") {
-            let sw = is_key_down(0x57) || is_key_down(0x26); // W / Up -> Jump swipe
-            let ss = is_key_down(0x53) || is_key_down(0x28); // S / Down -> Roll swipe
-            let sa = is_key_down(0x41) || is_key_down(0x25); // A / Left -> Left lane
-            let sd = is_key_down(0x44) || is_key_down(0x27); // D / Right -> Right lane
-            let (cx, cy, r) = (profile.joystick.cx, profile.joystick.cy, profile.joystick.radius);
-            if sw && !prev_swipe_w {
-                let _ = client.swipe(0, cx, cy, cx, (cy - r).max(0.10), focus.landscape);
+            if let Some(mut swp) = active_swipe.take() {
+                swp.step += 1;
+                if swp.step <= 3 {
+                    let t = swp.step as f32 / 3.0;
+                    let nx = swp.x0 + (swp.x1 - swp.x0) * t;
+                    let ny = swp.y0 + (swp.y1 - swp.y0) * t;
+                    if client.finger_move(0, nx, ny, swp.rotated_90) {
+                        active_swipe = Some(swp);
+                    } else {
+                        let _ = client.finger_up(0);
+                    }
+                } else {
+                    let _ = client.finger_up(0);
+                }
+            } else {
+                let sw = is_key_down(0x57) || is_key_down(0x26); // W / Up -> Jump swipe
+                let ss = is_key_down(0x53) || is_key_down(0x28); // S / Down -> Roll swipe
+                let sa = is_key_down(0x41) || is_key_down(0x25); // A / Left -> Left lane
+                let sd = is_key_down(0x44) || is_key_down(0x27); // D / Right -> Right lane
+                let (cx, cy, r) = (profile.joystick.cx, profile.joystick.cy, profile.joystick.radius);
+                let target = if sw && !prev_swipe_w {
+                    Some((cx, (cy - r).max(0.10)))
+                } else if ss && !prev_swipe_s {
+                    Some((cx, (cy + r).min(0.90)))
+                } else if sa && !prev_swipe_a {
+                    Some(((cx - r).max(0.10), cy))
+                } else if sd && !prev_swipe_d {
+                    Some(((cx + r).min(0.90), cy))
+                } else {
+                    None
+                };
+                if let Some((x1, y1)) = target
+                    && client.finger_down(0, cx, cy, rotated_90)
+                {
+                    active_swipe = Some(ActiveSwipe {
+                        x0: cx,
+                        y0: cy,
+                        x1,
+                        y1,
+                        step: 0,
+                        rotated_90,
+                    });
+                }
+                prev_swipe_w = sw;
+                prev_swipe_s = ss;
+                prev_swipe_a = sa;
+                prev_swipe_d = sd;
             }
-            if ss && !prev_swipe_s {
-                let _ = client.swipe(0, cx, cy, cx, (cy + r).min(0.90), focus.landscape);
-            }
-            if sa && !prev_swipe_a {
-                let _ = client.swipe(0, cx, cy, (cx - r).max(0.10), cy, focus.landscape);
-            }
-            if sd && !prev_swipe_d {
-                let _ = client.swipe(0, cx, cy, (cx + r).min(0.90), cy, focus.landscape);
-            }
-            prev_swipe_w = sw;
-            prev_swipe_s = ss;
-            prev_swipe_a = sa;
-            prev_swipe_d = sd;
         } else {
             let mut dx = 0.0f32;
             let mut dy = 0.0f32;
@@ -1526,19 +1773,30 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
 
             let mag = (dx * dx + dy * dy).sqrt();
             if mag > 0.01 {
-                let nx = profile.joystick.cx + (dx / mag) * profile.joystick.radius;
-                let ny = profile.joystick.cy + (dy / mag) * profile.joystick.radius;
+                let rx = profile.joystick.radius;
+                let ry = (rx * aspect).min(0.45);
+                let nx = (profile.joystick.cx + (dx / mag) * rx).clamp(0.01, 0.99);
+                let ny = (profile.joystick.cy + (dy / mag) * ry).clamp(0.01, 0.99);
                 if !joy_active {
-                    if !client.finger_down(0, profile.joystick.cx, profile.joystick.cy, focus.landscape)
+                    if !client.finger_down(0, profile.joystick.cx, profile.joystick.cy, rotated_90)
+                        && (!try_reconnect(&mut client)
+                            || !client.finger_down(
+                                0,
+                                profile.joystick.cx,
+                                profile.joystick.cy,
+                                rotated_90,
+                            ))
                     {
-                        break;
+                        continue;
                     }
-                    let _ = client.finger_move(0, nx, ny, focus.landscape);
+                    let _ = client.finger_move(0, nx, ny, rotated_90);
                     joy_active = true;
                     last_joy_pos = (nx, ny);
                 } else if (nx - last_joy_pos.0).abs() > 0.002 || (ny - last_joy_pos.1).abs() > 0.002 {
-                    if !client.finger_move(0, nx, ny, focus.landscape) {
-                        break;
+                    if !client.finger_move(0, nx, ny, rotated_90) {
+                        joy_active = false;
+                        let _ = try_reconnect(&mut client);
+                        continue;
                     }
                     last_joy_pos = (nx, ny);
                 }
@@ -1556,7 +1814,7 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 if unsafe { GetCursorPos(&mut pt) }.is_ok() {
                     if !look_active {
                         look_pos = (profile.mouse_look.cx, profile.mouse_look.cy);
-                        let _ = client.finger_down(1, look_pos.0, look_pos.1, focus.landscape);
+                        let _ = client.finger_down(1, look_pos.0, look_pos.1, rotated_90);
                         let _ = unsafe { SetCursorPos(focus.cx, focus.cy) };
                         look_active = true;
                     } else {
@@ -1566,16 +1824,18 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                             let scale = 0.00055 * profile.mouse_look.sensitivity;
                             look_pos.0 += dmx * scale;
                             look_pos.1 += dmy * scale;
-                            if !(0.35..=0.95).contains(&look_pos.0)
-                                || !(0.12..=0.88).contains(&look_pos.1)
+                            let min_x = (profile.mouse_look.cx - 0.28).max(0.04);
+                            let max_x = (profile.mouse_look.cx + 0.28).min(0.96);
+                            let min_y = (profile.mouse_look.cy - 0.32).max(0.06);
+                            let max_y = (profile.mouse_look.cy + 0.32).min(0.94);
+                            if !(min_x..=max_x).contains(&look_pos.0)
+                                || !(min_y..=max_y).contains(&look_pos.1)
                             {
                                 let _ = client.finger_up(1);
                                 look_pos = (profile.mouse_look.cx, profile.mouse_look.cy);
-                                let _ =
-                                    client.finger_down(1, look_pos.0, look_pos.1, focus.landscape);
+                                let _ = client.finger_down(1, look_pos.0, look_pos.1, rotated_90);
                             } else {
-                                let _ =
-                                    client.finger_move(1, look_pos.0, look_pos.1, focus.landscape);
+                                let _ = client.finger_move(1, look_pos.0, look_pos.1, rotated_90);
                             }
                             let _ = unsafe { SetCursorPos(focus.cx, focus.cy) };
                         }
@@ -1591,7 +1851,7 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 let fire_down = hook_shared().lmb_down.load(Ordering::Acquire);
                 if fire_down && lmb_fire_slot.is_none() {
                     let (fx, fy) = find_button_pos(&profile, "fire", (0.85, 0.70));
-                    if client.finger_down(8, fx, fy, focus.landscape) {
+                    if client.finger_down(8, fx, fy, rotated_90) {
                         lmb_fire_slot = Some(8);
                     }
                 } else if !fire_down && let Some(s) = lmb_fire_slot.take() {
@@ -1601,7 +1861,7 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 let aim_down = hook_shared().rmb_down.load(Ordering::Acquire);
                 if aim_down && rmb_aim_slot.is_none() {
                     let (ax, ay) = find_button_pos(&profile, "aim", (0.92, 0.44));
-                    if client.finger_down(9, ax, ay, focus.landscape) {
+                    if client.finger_down(9, ax, ay, rotated_90) {
                         rmb_aim_slot = Some(9);
                     }
                 } else if !aim_down && let Some(s) = rmb_aim_slot.take() {
@@ -1615,32 +1875,35 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             let mut pt = POINT::default();
             unsafe { GetCursorPos(&mut pt) }.ok().map(|()| pt)
         };
+        let min_dim = (focus.client_w.min(focus.client_h) as f32).max(240.0);
+        let deadzone_px = (min_dim * 0.015).max(8.0);
+        let max_reach_px = (min_dim * 0.28).max(120.0);
 
         for (idx, tap) in profile.taps.iter().enumerate() {
             let down = is_key_down(tap.vk);
             let active = tap_slots.is_active(idx);
             if down && !active {
                 if let Some(slot) = tap_slots.acquire(idx)
-                    && !client.finger_down(slot, tap.x, tap.y, focus.landscape)
+                    && !client.finger_down(slot, tap.x, tap.y, rotated_90)
                 {
-                    if let Some(reconn) = ConsoleTouchClient::connect(console_port) {
-                        client = reconn;
-                    } else {
+                    let _ = tap_slots.release(idx);
+                    if !try_reconnect(&mut client) {
                         stop.store(true, Ordering::Release);
                     }
                     break;
                 }
             } else if down && active && tap.skill_shot {
-                // MOBA Smart Skill-Shot: drag skill pad outward in live cursor direction!
+                // MOBA Smart Skill-Shot: drag skill pad outward in live cursor direction (aspect-corrected)!
                 if let (Some(slot), Some(pt)) = (tap_slots.get(idx), cursor_pt) {
                     let vx = (pt.x - focus.cx) as f32;
                     let vy = (pt.y - focus.cy) as f32;
                     let dist = (vx * vx + vy * vy).sqrt();
-                    if dist > 12.0 {
-                        let reach = (dist / 220.0).clamp(0.25, 1.0) * 0.085;
-                        let sx = (tap.x + (vx / dist) * reach).clamp(0.02, 0.98);
-                        let sy = (tap.y + (vy / dist) * reach).clamp(0.02, 0.98);
-                        let _ = client.finger_move(slot, sx, sy, focus.landscape);
+                    if dist > deadzone_px {
+                        let reach_x = (dist / max_reach_px).clamp(0.25, 1.0) * 0.085;
+                        let reach_y = (reach_x * aspect).min(0.22);
+                        let sx = (tap.x + (vx / dist) * reach_x).clamp(0.02, 0.98);
+                        let sy = (tap.y + (vy / dist) * reach_y).clamp(0.02, 0.98);
+                        let _ = client.finger_move(slot, sx, sy, rotated_90);
                     }
                 }
             } else if !down
@@ -1652,6 +1915,25 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
         }
     }
 
+    // Always release focus ownership on loop exit so another running instance can never leave
+    // global cursor-lock or keyboard hooks permanently engaged OS-wide!
+    if hook_shared()
+        .focused_port
+        .compare_exchange(
+            console_port as u32,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        hook_shared().cursor_lock.store(false, Ordering::Release);
+        hook_shared().lmb_down.store(false, Ordering::Release);
+        hook_shared().rmb_down.store(false, Ordering::Release);
+    }
+    if active_swipe.take().is_some() {
+        let _ = client.finger_up(0);
+    }
     release_all(
         &mut client,
         &mut joy_active,

@@ -12,18 +12,23 @@
            Compressed="yes">
     <SummaryInformation Description="Valkyr — Pure-Rust Windows Android Emulator" />
 
-    <!-- Installing a newer version replaces the old one cleanly. -->
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Valkyr is already installed." />
+    <!-- Replace older OR same-version rebuilds cleanly without duplicate Apps & Features entries. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Valkyr is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
-    <!-- Close any running Valkyr window cleanly on upgrade or uninstall. -->
+    <!-- Close any running Valkyr window cleanly BEFORE InstallValidate / RemoveFiles! -->
     <util:CloseApplication Id="CloseValkyr"
                            Target="valkyr.exe"
                            CloseMessage="yes"
+                           Timeout="10"
                            RebootPrompt="no" />
+    <InstallExecuteSequence>
+      <Custom Action="override Wix4CloseApplications_X64" Before="InstallValidate" />
+    </InstallExecuteSequence>
 
-    <Icon Id="ValkyrIcon" SourceFile="$(var.Root)\assets\valkyr.ico" />
-    <Property Id="ARPPRODUCTICON" Value="ValkyrIcon" />
+    <Icon Id="ValkyrIcon.ico" SourceFile="$(var.Root)\assets\valkyr.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ValkyrIcon.ico" />
     <Property Id="ARPCOMMENTS" Value="Pure-Rust Windows Android emulator (WHPX + Vulkan 1.4)" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/swiftxzs/valkyr" />
     <Property Id="ARPHELPLINK" Value="https://github.com/swiftxzs/valkyr/issues" />
@@ -38,13 +43,6 @@
       <Component Id="MainApp" Directory="INSTALLFOLDER" Guid="C29E5A17-4B83-4F21-9D60-7A1E8C4B3F22">
         <File Id="ValkyrExe" Source="$(var.Root)\target\release\valkyr.exe" Name="valkyr.exe" />
         <File Id="ValkyrLicense" Source="$(var.Root)\LICENSE" Name="LICENSE.txt" />
-        <Environment Id="ValkyrUserPath"
-                     Name="PATH"
-                     Value="[INSTALLFOLDER]"
-                     Permanent="no"
-                     Part="last"
-                     Action="set"
-                     System="no" />
         <RegistryValue Root="HKCU"
                        Key="Software\Valkyr"
                        Name="InstallDir"
@@ -55,13 +53,29 @@
         <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
       </Component>
 
+      <Component Id="UserPathEnv" Directory="INSTALLFOLDER" Guid="7D14B8C2-3E95-49F1-8A42-6C5E9F01D3B4">
+        <Environment Id="ValkyrUserPath"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="no" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\Valkyr"
+                       Name="PathAdded"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+
       <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="E49C7B12-8D51-4F3A-A628-9B14C0E7D5A2">
         <Shortcut Id="StartMenuValkyr"
                   Name="Valkyr"
                   Description="Valkyr — Pure-Rust Windows Android Emulator"
                   Target="[#ValkyrExe]"
                   WorkingDirectory="INSTALLFOLDER"
-                  Icon="ValkyrIcon">
+                  Icon="ValkyrIcon.ico">
           <ShortcutProperty Key="System.AppUserModel.ID" Value="swiftxzs.Valkyr" />
         </Shortcut>
         <RegistryValue Root="HKCU"
@@ -78,7 +92,7 @@
                   Description="Valkyr — Pure-Rust Windows Android Emulator"
                   Target="[#ValkyrExe]"
                   WorkingDirectory="INSTALLFOLDER"
-                  Icon="ValkyrIcon">
+                  Icon="ValkyrIcon.ico">
           <ShortcutProperty Key="System.AppUserModel.ID" Value="swiftxzs.Valkyr" />
         </Shortcut>
         <RegistryValue Root="HKCU"

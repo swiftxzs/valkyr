@@ -2,7 +2,7 @@
 //! system image catalog, WinHTTP downloader (zero extra crates), and local extractor.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,9 +12,16 @@ use std::time::Duration;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
-    WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_LAST_MODIFIED, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetTimeouts,
+};
+use windows::Win32::Security::Cryptography::{
+    BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE, BCRYPT_HASH_LENGTH, BCRYPT_OBJECT_LENGTH,
+    BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCryptCloseAlgorithmProvider, BCryptCreateHash,
+    BCryptDestroyHash, BCryptFinishHash, BCryptGetProperty, BCryptHashData,
+    BCryptOpenAlgorithmProvider,
 };
 use windows_core::PCWSTR;
 
@@ -159,7 +166,7 @@ impl InstalledAndroidImage {
             if wb.len() >= 3 && wb[1] == b':' && (wb[2] == b'\\' || wb[2] == b'/') {
                 let drive = (wb[0] as char).to_ascii_lowercase();
                 let wsl_path = format!("/mnt/{drive}/{}", win_str[3..].replace('\\', "/"));
-                let _ = Command::new("wsl.exe")
+                let out = Command::new("wsl.exe")
                     .creation_flags(CREATE_NO_WINDOW)
                     .args([
                         "-e",
@@ -172,7 +179,22 @@ impl InstalledAndroidImage {
                         "encrypt,verity,quota",
                         &wsl_path,
                     ])
-                    .status();
+                    .output()
+                    .map_err(|e| format!("Failed to invoke wsl.exe mkfs.ext4: {e}"))?;
+                if !out.status.success() {
+                    let _ = fs::remove_file(&dst);
+                    return Err(format!(
+                        "mkfs.ext4 failed for {}: {}",
+                        dst.display(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+            } else {
+                let _ = fs::remove_file(&dst);
+                return Err(format!(
+                    "Cannot format userdata-rw.img on non-drive path: {}",
+                    dst.display()
+                ));
             }
         }
         Ok(dst)
@@ -212,12 +234,145 @@ pub struct GpuRuntimePackage {
     pub version: String,
     pub size_bytes: u64,
     pub zip_filename: String,
+    pub checksum: String,
 }
 
 impl GpuRuntimePackage {
     pub fn size_mib(&self) -> f64 {
         self.size_bytes as f64 / (1024.0 * 1024.0)
     }
+}
+
+/// Validate a manifest `<url>` filename is a safe single path segment (no `/`, `\`, `..`, or drive prefix).
+fn is_safe_manifest_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains(':')
+        && !name.starts_with('.')
+}
+
+/// Compute lowercase hex digest (`"SHA1"` or `"SHA256"`) of a file using Windows CNG (hardware SHA-NI).
+pub fn compute_file_hash_hex(path: &Path, algo_name: &str) -> Result<String, String> {
+    let alg_w = to_wide(algo_name);
+    let mut alg = BCRYPT_ALG_HANDLE::default();
+    unsafe {
+        BCryptOpenAlgorithmProvider(
+            &mut alg,
+            PCWSTR(alg_w.as_ptr()),
+            PCWSTR::null(),
+            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+        )
+        .ok()
+        .map_err(|e| format!("BCryptOpenAlgorithmProvider({algo_name}) failed: {e}"))?;
+    }
+    struct AlgGuard(BCRYPT_ALG_HANDLE);
+    impl Drop for AlgGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = BCryptCloseAlgorithmProvider(self.0, 0);
+            }
+        }
+    }
+    let _alg_guard = AlgGuard(alg);
+
+    let mut obj_len = 0u32;
+    let mut hash_len = 0u32;
+    let mut cb = 0u32;
+    unsafe {
+        BCryptGetProperty(
+            alg.into(),
+            BCRYPT_OBJECT_LENGTH,
+            Some(std::slice::from_raw_parts_mut(
+                (&mut obj_len as *mut u32).cast::<u8>(),
+                4,
+            )),
+            &mut cb,
+            0,
+        )
+        .ok()
+        .map_err(|e| format!("BCryptGetProperty(ObjectLength) failed: {e}"))?;
+        BCryptGetProperty(
+            alg.into(),
+            BCRYPT_HASH_LENGTH,
+            Some(std::slice::from_raw_parts_mut(
+                (&mut hash_len as *mut u32).cast::<u8>(),
+                4,
+            )),
+            &mut cb,
+            0,
+        )
+        .ok()
+        .map_err(|e| format!("BCryptGetProperty(HashLength) failed: {e}"))?;
+    }
+
+    let mut hash_obj = vec![0u8; obj_len as usize];
+    let mut hash = BCRYPT_HASH_HANDLE::default();
+    unsafe {
+        BCryptCreateHash(alg, &mut hash, Some(&mut hash_obj), None, 0)
+            .ok()
+            .map_err(|e| format!("BCryptCreateHash failed: {e}"))?;
+    }
+    struct HashGuard(BCRYPT_HASH_HANDLE);
+    impl Drop for HashGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = BCryptDestroyHash(self.0);
+            }
+        }
+    }
+    let _hash_guard = HashGuard(hash);
+
+    let mut file = File::open(path)
+        .map_err(|e| format!("Failed to open {} for hashing: {e}", path.display()))?;
+    let mut buf = vec![0u8; 512 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Read {} failed: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        unsafe {
+            BCryptHashData(hash, &buf[..n], 0)
+                .ok()
+                .map_err(|e| format!("BCryptHashData failed: {e}"))?;
+        }
+    }
+
+    let mut digest = vec![0u8; hash_len as usize];
+    unsafe {
+        BCryptFinishHash(hash, &mut digest, 0)
+            .ok()
+            .map_err(|e| format!("BCryptFinishHash failed: {e}"))?;
+    }
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Verify a file's SHA-1 (40 hex) or SHA-256 (64 hex) checksum when `expected` is non-empty.
+pub fn verify_file_checksum(path: &Path, expected: &str) -> Result<(), String> {
+    let exp = expected.trim().to_ascii_lowercase();
+    if exp.is_empty() {
+        return Ok(());
+    }
+    let algo = match exp.len() {
+        40 => "SHA1",
+        64 => "SHA256",
+        _ => return Ok(()),
+    };
+    let actual = compute_file_hash_hex(path, algo)?;
+    if actual != exp {
+        return Err(format!(
+            "{algo} checksum mismatch (expected {exp}, got {actual})"
+        ));
+    }
+    Ok(())
 }
 
 /// Fetch Google's official stable Windows x64 WHPX + Vulkan/ANGLE `gfxstream` GPU runtime.
@@ -240,7 +395,8 @@ pub fn parse_gpu_runtime_manifest(xml: &str) -> Option<GpuRuntimePackage> {
         let block = &rest[..end];
         cursor = &rest[end + "</remotePackage>".len()..];
 
-        if !block.starts_with("<remotePackage path=\"emulator\"") {
+        let header = block.split('>').next().unwrap_or("");
+        if !header.contains("path=\"emulator\"") || header.contains("obsolete=\"true\"") {
             continue;
         }
         let is_stable = block.contains("channelRef ref=\"channel-0\"");
@@ -272,16 +428,18 @@ pub fn parse_gpu_runtime_manifest(xml: &str) -> Option<GpuRuntimePackage> {
             if host_os != "windows" || (!host_arch.is_empty() && host_arch != "x64") {
                 continue;
             }
-            if !url.contains("x64") || !url.ends_with(".zip") {
+            if !url.contains("x64") || !url.ends_with(".zip") || !is_safe_manifest_filename(&url) {
                 continue;
             }
             let size_bytes = extract_tag(ab, "size")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
+            let checksum = extract_tag(ab, "checksum").unwrap_or_default();
             let pkg = GpuRuntimePackage {
                 version: version.clone(),
                 size_bytes,
                 zip_filename: url,
+                checksum,
             };
             let parse_ver = |v: &str| -> (u32, u32, u32) {
                 let mut it = v.split('.');
@@ -303,7 +461,7 @@ pub fn parse_gpu_runtime_manifest(xml: &str) -> Option<GpuRuntimePackage> {
 }
 
 /// Download & extract Google's official Windows x64 WHPX + `gfxstream` / Vulkan 3D runtime
-/// with progress reporting and optional cancellation for the GUI launcher.
+/// with SHA-1/SHA-256 verification and atomic staging extraction.
 pub fn install_gpu_runtime_cancellable<F: FnMut(u64, u64, &str)>(
     cancel: Option<&AtomicBool>,
     mut on_progress: F,
@@ -314,9 +472,10 @@ pub fn install_gpu_runtime_cancellable<F: FnMut(u64, u64, &str)>(
     on_progress(0, 1, "Fetching Google Android Emulator manifest...");
     let pkg = fetch_stable_gpu_runtime()?;
     let dest_dir = gpu_runtime_dir();
-    fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("Failed to create {}: {e}", dest_dir.display()))?;
-    let zip_path = dest_dir.join(&pkg.zip_filename);
+    let dl_dir = valkyr_data_dir().join("downloads");
+    fs::create_dir_all(&dl_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dl_dir.display()))?;
+    let zip_path = dl_dir.join(&pkg.zip_filename);
 
     println!(
         "Downloading official Google Android Emulator v{} ({:.1} MiB)\n  URL : https://{REPO_HOST}{TOOLS_BASE_PATH}{}\n  Dest: {}",
@@ -342,15 +501,26 @@ pub fn install_gpu_runtime_cancellable<F: FnMut(u64, u64, &str)>(
         },
     )?;
 
+    if !pkg.checksum.is_empty() {
+        on_progress(
+            pkg.size_bytes,
+            pkg.size_bytes.max(1),
+            "Verifying archive checksum...",
+        );
+        if let Err(e) = verify_file_checksum(&zip_path, &pkg.checksum) {
+            let _ = fs::remove_file(&zip_path);
+            return Err(format!("Google Android Emulator archive failed integrity check: {e}"));
+        }
+    }
+
     on_progress(
         pkg.size_bytes,
         pkg.size_bytes.max(1),
         "Extracting Google Android Emulator...",
     );
     println!("Extracting Google Android Emulator...");
-    let extract_res = fast_extract_zip(&zip_path, &dest_dir);
+    extract_zip_atomic(&zip_path, &dest_dir)?;
     let _ = fs::remove_file(&zip_path);
-    extract_res?;
     on_progress(pkg.size_bytes, pkg.size_bytes.max(1), "Done");
 
     find_installed_gpu_runtime().ok_or_else(|| {
@@ -394,9 +564,9 @@ pub fn parse_playstore_manifest(xml: &str) -> Vec<AndroidImageEntry> {
 }
 
 /// Parse `sys-img2-3.xml` remotePackage blocks for standard 4 KB `x86_64` Android 11–16 images
-/// (API 30–36), selecting the Windows-compatible archive when OS-specific archives exist.
+/// (API 30–36), preferring highest stable revision and selecting the Windows-compatible archive.
 pub fn parse_manifest(xml: &str, flavor: ImageFlavor) -> Vec<AndroidImageEntry> {
-    let mut results: Vec<AndroidImageEntry> = Vec::new();
+    let mut results: Vec<(u32, AndroidImageEntry)> = Vec::new();
     let mut cursor = xml;
     while let Some(start) = cursor.find("<remotePackage ") {
         let rest = &cursor[start..];
@@ -406,9 +576,12 @@ pub fn parse_manifest(xml: &str, flavor: ImageFlavor) -> Vec<AndroidImageEntry> 
         let block = &rest[..end];
         cursor = &rest[end + "</remotePackage>".len()..];
 
-        // Skip extension-level add-ons (e.g. path="system-images;android-33-ext4;...") and obsolete images.
+        // Skip extension-level add-ons (e.g. path="system-images;android-33-ext4;..."), obsolete, and previews.
         let header = block.split('>').next().unwrap_or("");
-        if header.contains("-ext") || header.contains("obsolete=\"true\"") {
+        if header.contains("-ext")
+            || header.contains("obsolete=\"true\"")
+            || extract_tag(block, "codename").is_some_and(|c| !c.is_empty())
+        {
             continue;
         }
         let abi = extract_tag(block, "abi").unwrap_or_default();
@@ -427,37 +600,38 @@ pub fn parse_manifest(xml: &str, flavor: ImageFlavor) -> Vec<AndroidImageEntry> 
         let Some((zip_filename, size_bytes, sha1)) = select_windows_archive(block) else {
             continue;
         };
-        if !zip_filename.ends_with(".zip") || zip_filename.contains("ps16k") {
+        if !zip_filename.ends_with(".zip")
+            || zip_filename.contains("ps16k")
+            || !is_safe_manifest_filename(&zip_filename)
+        {
             continue;
         }
         let display_name = extract_tag(block, "display-name")
             .unwrap_or_else(|| format!("Android API {api_level} x86_64"));
+        let rev = extract_tag(block, "major")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
 
-        // Keep one entry per API level (preferring newer revision if duplicated).
-        if let Some(existing) = results.iter_mut().find(|e| e.api_level == api_level) {
-            *existing = AndroidImageEntry {
-                api_level,
-                flavor,
-                display_name,
-                abi,
-                size_bytes,
-                zip_filename,
-                sha1,
-            };
+        let entry = AndroidImageEntry {
+            api_level,
+            flavor,
+            display_name,
+            abi,
+            size_bytes,
+            zip_filename,
+            sha1,
+        };
+        if let Some((best_rev, existing)) = results.iter_mut().find(|(_, e)| e.api_level == api_level) {
+            if rev >= *best_rev {
+                *best_rev = rev;
+                *existing = entry;
+            }
         } else {
-            results.push(AndroidImageEntry {
-                api_level,
-                flavor,
-                display_name,
-                abi,
-                size_bytes,
-                zip_filename,
-                sha1,
-            });
+            results.push((rev, entry));
         }
     }
-    results.sort_by_key(|e| e.api_level);
-    results
+    results.sort_by_key(|(_, e)| e.api_level);
+    results.into_iter().map(|(_, e)| e).collect()
 }
 
 fn select_windows_archive(block: &str) -> Option<(String, u64, String)> {
@@ -508,8 +682,13 @@ fn extract_tag(block: &str, tag: &str) -> Option<String> {
     while let Some(idx) = search.find(&open) {
         let after_open = &search[idx + open.len()..];
         let next_ch = after_open.chars().next()?;
-        if next_ch == '>' || next_ch.is_ascii_whitespace() {
+        if next_ch == '>' || next_ch == '/' || next_ch.is_ascii_whitespace() {
             let gt = after_open.find('>')?;
+            // Skip self-closing tags like `<codename/>` instead of scanning into later elements!
+            if after_open[..gt].trim_end().ends_with('/') {
+                search = &after_open[gt + 1..];
+                continue;
+            }
             let body = &after_open[gt + 1..];
             let close = format!("</{tag}>");
             let end = body.find(&close)?;
@@ -520,27 +699,37 @@ fn extract_tag(block: &str, tag: &str) -> Option<String> {
     None
 }
 
-/// Fast `.NET System.IO.Compression.ZipFile` extraction (5–10× faster than PowerShell `Expand-Archive`).
+/// Fast `.NET System.IO.Compression.ZipFile` extraction with strict error termination
+/// (`$ErrorActionPreference = 'Stop'`) and trailing-separator Zip Slip protection.
 fn fast_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     let ps = r#"
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zip = [System.IO.Compression.ZipFile]::OpenRead($env:VALKYR_ZIP)
 try {
-    $dstRoot = [System.IO.Path]::GetFullPath($env:VALKYR_DST)
-    foreach ($entry in $zip.Entries) {
-        $target = [System.IO.Path]::GetFullPath((Join-Path $dstRoot $entry.FullName))
-        if (-not $target.StartsWith($dstRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-            continue
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($env:VALKYR_ZIP)
+    try {
+        $sep = [System.IO.Path]::DirectorySeparatorChar
+        $dstBase = [System.IO.Path]::GetFullPath($env:VALKYR_DST).TrimEnd('\', '/')
+        $dstPrefix = $dstBase + $sep
+        foreach ($entry in $zip.Entries) {
+            $target = [System.IO.Path]::GetFullPath((Join-Path $dstBase $entry.FullName))
+            $isRootDir = [string]::IsNullOrEmpty($entry.Name) -and $target.Equals($dstBase, [System.StringComparison]::OrdinalIgnoreCase)
+            if (-not $isRootDir -and -not $target.StartsWith($dstPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Zip Slip path traversal blocked: $($entry.FullName)"
+            }
+            if ([string]::IsNullOrEmpty($entry.Name)) {
+                [System.IO.Directory]::CreateDirectory($target) | Out-Null
+            } else {
+                [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
+            }
         }
-        if ([string]::IsNullOrEmpty($entry.Name)) {
-            [System.IO.Directory]::CreateDirectory($target) | Out-Null
-        } else {
-            [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
-        }
+    } finally {
+        $zip.Dispose()
     }
-} finally {
-    $zip.Dispose()
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
 }
 "#;
     let out = Command::new("powershell.exe")
@@ -559,9 +748,50 @@ try {
     Ok(())
 }
 
+/// Extract `zip_path` into a sibling staging folder and atomically swap into `dest_dir` so
+/// interrupted extractions never leave half-unpacked directories masquerading as installed!
+fn extract_zip_atomic(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    let parent = dest_dir
+        .parent()
+        .ok_or_else(|| format!("Invalid destination dir: {}", dest_dir.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    let name = dest_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("extract");
+    let staging = parent.join(format!("{name}.staging"));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)
+        .map_err(|e| format!("Failed to create {}: {e}", staging.display()))?;
+
+    if let Err(e) = fast_extract_zip(zip_path, &staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    let backup = parent.join(format!("{name}.old"));
+    let _ = fs::remove_dir_all(&backup);
+    let had_old = dest_dir.exists();
+    if had_old && fs::rename(dest_dir, &backup).is_err() {
+        let _ = fs::remove_dir_all(dest_dir);
+    }
+    if let Err(e) = fs::rename(&staging, dest_dir) {
+        if had_old && backup.exists() {
+            let _ = fs::rename(&backup, dest_dir);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!(
+            "Failed to commit extracted directory {}: {e}",
+            dest_dir.display()
+        ));
+    }
+    let _ = fs::remove_dir_all(&backup);
+    Ok(())
+}
+
 /// Download and unpack an official `x86_64` image for `api_level` (30–36) and `flavor`,
-/// reporting `(downloaded_bytes, total_bytes, phase)` to `on_progress` with optional cancellation
-/// and automatic HTTP Range resume on network stalls/drops.
+/// verifying SHA-1/SHA-256 manifest checksum and using atomic staging extraction.
 pub fn download_and_extract_cancellable<F: FnMut(u64, u64, &str)>(
     api_level: u32,
     flavor: ImageFlavor,
@@ -581,9 +811,10 @@ pub fn download_and_extract_cancellable<F: FnMut(u64, u64, &str)>(
         })?;
 
     let dest_dir = images_root_dir().join(format!("android-{api_level}-{}", flavor.dir_slug()));
-    fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("Failed to create {}: {e}", dest_dir.display()))?;
-    let zip_path = dest_dir.join(&entry.zip_filename);
+    let dl_dir = valkyr_data_dir().join("downloads");
+    fs::create_dir_all(&dl_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dl_dir.display()))?;
+    let zip_path = dl_dir.join(&entry.zip_filename);
 
     println!(
         "Downloading {} [{}] ({:.1} MiB)\n  URL : {}\n  Dest: {}",
@@ -606,15 +837,26 @@ pub fn download_and_extract_cancellable<F: FnMut(u64, u64, &str)>(
         },
     )?;
 
+    if !entry.sha1.is_empty() {
+        on_progress(
+            entry.size_bytes,
+            entry.size_bytes.max(1),
+            "Verifying image checksum...",
+        );
+        if let Err(e) = verify_file_checksum(&zip_path, &entry.sha1) {
+            let _ = fs::remove_file(&zip_path);
+            return Err(format!("Downloaded image failed integrity check: {e}"));
+        }
+    }
+
     on_progress(
         entry.size_bytes,
         entry.size_bytes.max(1),
         "Extracting system image...",
     );
     println!("Extracting system image...");
-    let extract_res = fast_extract_zip(&zip_path, &dest_dir);
+    extract_zip_atomic(&zip_path, &dest_dir)?;
     let _ = fs::remove_file(&zip_path);
-    extract_res?;
     on_progress(entry.size_bytes, entry.size_bytes.max(1), "Done");
 
     find_installed_image_flavor(api_level, flavor).ok_or_else(|| {
@@ -706,12 +948,21 @@ impl Drop for WinHttpHandle {
     }
 }
 
+/// Owned WinHTTP request bundle: fields drop in declaration order (`req` -> `_conn` -> `_session`),
+/// guaranteeing child handles are always closed before parent handles!
+struct WinHttpRequest {
+    req: WinHttpHandle,
+    _conn: WinHttpHandle,
+    _session: WinHttpHandle,
+    status_code: u32,
+}
+
 fn open_https_request_opts(
     host: &str,
     path: &str,
     extra_headers: &[(&str, &str)],
     receive_timeout_ms: i32,
-) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u32), String> {
+) -> Result<WinHttpRequest, String> {
     let ua = to_wide(&format!("Valkyr/{}", env!("CARGO_PKG_VERSION")));
     let session = unsafe {
         WinHttpOpen(
@@ -789,7 +1040,12 @@ fn open_https_request_opts(
         .map_err(|e| format!("WinHttpQueryHeaders failed: {e}"))?;
     }
 
-    Ok((session, conn, req, status_code))
+    Ok(WinHttpRequest {
+        req,
+        _conn: conn,
+        _session: session,
+        status_code,
+    })
 }
 
 fn query_header_string(req: *mut core::ffi::c_void, query: u32, custom_name: Option<&str>) -> Option<String> {
@@ -798,20 +1054,28 @@ fn query_header_string(req: *mut core::ffi::c_void, query: u32, custom_name: Opt
         .as_ref()
         .map(|w| PCWSTR(w.as_ptr()))
         .unwrap_or_else(PCWSTR::null);
-    let mut buf = [0u16; 256];
-    let mut byte_len = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    let mut byte_len = 0u32;
+    let _ = unsafe {
+        WinHttpQueryHeaders(req, query, name_ptr, None, &mut byte_len, std::ptr::null_mut())
+    };
+    if byte_len == 0 || byte_len > 64 * 1024 {
+        return None;
+    }
+    let u16_cap = (byte_len as usize).div_ceil(std::mem::size_of::<u16>()) + 1;
+    let mut buf = vec![0u16; u16_cap];
+    let mut actual_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
     unsafe {
         WinHttpQueryHeaders(
             req,
             query,
             name_ptr,
             Some(buf.as_mut_ptr().cast()),
-            &mut byte_len,
+            &mut actual_bytes,
             std::ptr::null_mut(),
         )
         .ok()?;
     }
-    let u16_len = (byte_len as usize) / std::mem::size_of::<u16>();
+    let u16_len = (actual_bytes as usize) / std::mem::size_of::<u16>();
     let slice = &buf[..u16_len.min(buf.len())];
     let trimmed = slice
         .iter()
@@ -827,9 +1091,14 @@ fn query_content_length(req: *mut core::ffi::c_void) -> Option<u64> {
         .filter(|&n| n > 0)
 }
 
-/// Parse an HTTP `Content-Range` header such as `"bytes 1048576-2097151/10485760"` into `(start, total)`.
+/// Parse an HTTP `Content-Range` header (case-insensitive `bytes ` unit, RFC 9110) such as
+/// `"bytes 1048576-2097151/10485760"` into `(start, total)`.
 pub(crate) fn parse_content_range(header: &str) -> Option<(u64, Option<u64>)> {
-    let rest = header.trim().strip_prefix("bytes ")?.trim();
+    let h = header.trim();
+    if h.len() < 6 || !h[..6].eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let rest = h[6..].trim();
     let (range_part, total_part) = rest.split_once('/')?;
     let (start_str, _end_str) = range_part.split_once('-')?;
     let start = start_str.trim().parse::<u64>().ok()?;
@@ -839,6 +1108,20 @@ pub(crate) fn parse_content_range(header: &str) -> Option<(u64, Option<u64>)> {
         total_part.trim().parse::<u64>().ok()
     };
     Some((start, total))
+}
+
+/// Parse an HTTP 416 `Content-Range: bytes */<total>` header into `Some(total)`.
+fn parse_unsatisfied_range_total(header: &str) -> Option<u64> {
+    let h = header.trim();
+    if h.len() < 6 || !h[..6].eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let rest = h[6..].trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    if range_part.trim() != "*" {
+        return None;
+    }
+    total_part.trim().parse::<u64>().ok()
 }
 
 /// Public zero-dependency HTTPS GET returning UTF-8 text (reused for manifests and GitHub Releases API).
@@ -865,10 +1148,11 @@ fn http_get_string_once(
     path: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<String, String> {
-    let (_s, _c, req, status_code) = open_https_request_opts(host, path, extra_headers, 25_000)?;
-    if !(200..300).contains(&status_code) {
+    let http = open_https_request_opts(host, path, extra_headers, 25_000)?;
+    if !(200..300).contains(&http.status_code) {
         return Err(format!(
-            "HTTPS GET https://{host}{path} returned HTTP {status_code}"
+            "HTTPS GET https://{host}{path} returned HTTP {}",
+            http.status_code
         ));
     }
     let mut out = Vec::with_capacity(64 * 1024);
@@ -876,7 +1160,7 @@ fn http_get_string_once(
     loop {
         let mut read = 0u32;
         unsafe {
-            WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
+            WinHttpReadData(http.req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
                 .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
         }
         if read == 0 {
@@ -932,10 +1216,13 @@ pub fn download_https_to_file_resumable<F: FnMut(u64, u64, Option<&str>)>(
         return Err("Download cancelled".into());
     }
 
-    let tmp = dest.with_extension("part");
+    // Append `.part` instead of replacing extension so `Valkyr-X.msi` and `valkyr-X.exe` never collide!
+    let tmp = PathBuf::from(format!("{}.part", dest.display()));
+    let validator_path = PathBuf::from(format!("{}.etag", dest.display()));
     let mut offset = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     if expected_bytes > 0 && offset > expected_bytes {
         let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&validator_path);
         offset = 0;
     }
 
@@ -950,23 +1237,41 @@ pub fn download_https_to_file_resumable<F: FnMut(u64, u64, Option<&str>)>(
         }
 
         let range_val = (offset > 0).then(|| format!("bytes={offset}-"));
+        let if_range_val = if offset > 0 {
+            fs::read_to_string(&validator_path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         let mut req_headers: Vec<(&str, &str)> = extra_headers.to_vec();
         if let Some(ref rv) = range_val {
             req_headers.push(("Range", rv.as_str()));
         }
+        if let Some(ref ir) = if_range_val {
+            req_headers.push(("If-Range", ir.as_str()));
+        }
 
         let attempt_res: Result<bool, String> = (|| {
-            let (_s, _c, req, status_code) =
-                open_https_request_opts(host, path, &req_headers, RECEIVE_TIMEOUT_MS)?;
+            let http = open_https_request_opts(host, path, &req_headers, RECEIVE_TIMEOUT_MS)?;
+            let status_code = http.status_code;
+            let req_h = http.req.0;
 
             if status_code == 416 {
-                // Range Not Satisfiable — either the `.part` file is already complete or stale.
-                if total_expected > 0 && offset == total_expected {
+                // Verify `Content-Range: bytes */<actual>` before accepting an existing `.part` as complete!
+                let remote_total = query_header_string(req_h, WINHTTP_QUERY_CUSTOM, Some("Content-Range"))
+                    .and_then(|cr| parse_unsatisfied_range_total(&cr));
+                if let Some(actual) = remote_total
+                    && actual == offset
+                    && (expected_bytes == 0 || actual == expected_bytes)
+                {
                     return Ok(true);
                 }
                 let _ = fs::remove_file(&tmp);
+                let _ = fs::remove_file(&validator_path);
                 offset = 0;
-                return Err("Server rejected resume offset (HTTP 416); restarting from 0".into());
+                return Ok(false);
             }
 
             if status_code != 200 && status_code != 206 {
@@ -975,19 +1280,38 @@ pub fn download_https_to_file_resumable<F: FnMut(u64, u64, Option<&str>)>(
                 ));
             }
 
-            let resp_content_len = query_content_length(req.0);
+            // Persist strong ETag (or Last-Modified) for `If-Range` safety across resumes.
+            let resp_validator = query_header_string(req_h, WINHTTP_QUERY_ETAG, None)
+                .filter(|e| !e.is_empty() && !e.starts_with("W/"))
+                .or_else(|| query_header_string(req_h, WINHTTP_QUERY_LAST_MODIFIED, None));
+            let resp_content_len = query_content_length(req_h);
+
             let mut file = if status_code == 206 && offset > 0 {
-                if let Some(cr) = query_header_string(req.0, WINHTTP_QUERY_CUSTOM, Some("Content-Range"))
-                    && let Some((cr_start, cr_total)) = parse_content_range(&cr)
-                {
-                    if cr_start != offset {
+                let parsed_cr = query_header_string(req_h, WINHTTP_QUERY_CUSTOM, Some("Content-Range"))
+                    .and_then(|cr| parse_content_range(&cr));
+                let Some((cr_start, cr_total)) = parsed_cr else {
+                    // Missing/invalid Content-Range on 206: restart cleanly from 0!
+                    let _ = fs::remove_file(&tmp);
+                    let _ = fs::remove_file(&validator_path);
+                    offset = 0;
+                    return Ok(false);
+                };
+                if cr_start != offset {
+                    let _ = fs::remove_file(&tmp);
+                    let _ = fs::remove_file(&validator_path);
+                    offset = 0;
+                    return Ok(false);
+                }
+                if let Some(t) = cr_total {
+                    if expected_bytes > 0 && t != expected_bytes {
+                        let _ = fs::remove_file(&tmp);
+                        let _ = fs::remove_file(&validator_path);
+                        offset = 0;
                         return Err(format!(
-                            "Resume offset mismatch (wanted {offset}, got {cr_start})"
+                            "Remote file size mismatch (expected {expected_bytes} B, server reports {t} B)"
                         ));
                     }
-                    if let Some(t) = cr_total {
-                        total_expected = t;
-                    }
+                    total_expected = t;
                 } else if let Some(cl) = resp_content_len {
                     total_expected = offset.saturating_add(cl);
                 }
@@ -1004,7 +1328,17 @@ pub fn download_https_to_file_resumable<F: FnMut(u64, u64, Option<&str>)>(
                 // Server sent full 200 OK — start cleanly from byte 0.
                 offset = 0;
                 if let Some(cl) = resp_content_len {
+                    if expected_bytes > 0 && cl != expected_bytes {
+                        return Err(format!(
+                            "Remote file size mismatch (expected {expected_bytes} B, server returned {cl} B)"
+                        ));
+                    }
                     total_expected = cl;
+                }
+                if let Some(ref v) = resp_validator {
+                    let _ = fs::write(&validator_path, v);
+                } else {
+                    let _ = fs::remove_file(&validator_path);
                 }
                 File::create(&tmp).map_err(|e| format!("Create {} failed: {e}", tmp.display()))?
             };
@@ -1022,7 +1356,7 @@ pub fn download_https_to_file_resumable<F: FnMut(u64, u64, Option<&str>)>(
                 }
                 let mut read = 0u32;
                 let read_res = unsafe {
-                    WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
+                    WinHttpReadData(req_h, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
                 };
                 if let Err(e) = read_res {
                     let _ = file.flush();
@@ -1067,6 +1401,7 @@ pub fn download_https_to_file_resumable<F: FnMut(u64, u64, Option<&str>)>(
             if total_expected > 0 && offset > total_expected {
                 let got = offset;
                 let _ = fs::remove_file(&tmp);
+                let _ = fs::remove_file(&validator_path);
                 offset = 0;
                 return Err(format!(
                     "Downloaded size ({got} B) exceeded expected ({total_expected} B)"
@@ -1083,9 +1418,9 @@ pub fn download_https_to_file_resumable<F: FnMut(u64, u64, Option<&str>)>(
                 if is_cancelled() {
                     return Err("Download cancelled (partial progress saved for resume)".into());
                 }
-                // Don't retry permanent client errors (except 416 handled above) or disk failures.
                 let non_retryable = e.starts_with("Disk write failed")
                     || e.starts_with("Create ")
+                    || e.starts_with("Remote file size mismatch")
                     || e.contains("returned HTTP 404")
                     || e.contains("returned HTTP 403")
                     || e.contains("returned HTTP 401");
@@ -1101,7 +1436,6 @@ pub fn download_https_to_file_resumable<F: FnMut(u64, u64, Option<&str>)>(
                     offset as f64 / 1_048_576.0
                 );
                 on_progress(offset, total_expected.max(offset).max(1), Some(&msg));
-                // Sleep in small increments so Cancel responds immediately.
                 for _ in 0..(backoff_secs * 10) {
                     if is_cancelled() {
                         return Err("Download cancelled (partial progress saved for resume)".into());
@@ -1112,6 +1446,7 @@ pub fn download_https_to_file_resumable<F: FnMut(u64, u64, Option<&str>)>(
         }
     }
 
+    let _ = fs::remove_file(&validator_path);
     if dest.exists() {
         let _ = fs::remove_file(dest);
     }

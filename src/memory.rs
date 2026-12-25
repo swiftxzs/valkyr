@@ -33,7 +33,10 @@ unsafe impl Sync for GuestMemory {}
 impl GuestMemory {
     /// Allocate `size` bytes (rounded up to 4 KiB page boundary), zero-initialized by Windows.
     pub fn new(size: usize) -> Result<Self, String> {
-        let aligned = size.max(PAGE_SIZE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let aligned = size
+            .max(PAGE_SIZE)
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or_else(|| format!("GuestMemory size overflow ({size} bytes)"))?;
         // SAFETY: VirtualAlloc with null address reserves and commits fresh zeroed pages.
         let raw = unsafe { VirtualAlloc(None, aligned, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
         let ptr = NonNull::new(raw.cast::<u8>())
@@ -63,19 +66,8 @@ impl GuestMemory {
         self.len == 0
     }
 
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `ptr` is valid for `len` bytes for the lifetime of `self`.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-    }
-
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `ptr` is valid and exclusively borrowed.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
-    }
-
-    pub fn write_bytes(&mut self, gpa: u64, data: &[u8]) -> Result<(), String> {
+    /// Write bytes into guest memory via raw pointers (safe even when mapped into live WHPX vCPUs).
+    pub fn write_bytes_shared(&self, gpa: u64, data: &[u8]) -> Result<(), String> {
         let off = usize::try_from(gpa).map_err(|_| "GPA overflow".to_string())?;
         let end = off
             .checked_add(data.len())
@@ -86,8 +78,17 @@ impl GuestMemory {
                 self.len
             ));
         }
-        self.as_mut_slice()[off..end].copy_from_slice(data);
+        // SAFETY: Range [off..end] is bounds-checked within `self.ptr..self.ptr + self.len`,
+        // `data` is a distinct host slice, and raw pointer copy avoids creating `&mut [u8]`
+        // over memory concurrently accessible by WHPX vCPUs.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.as_ptr().add(off), data.len());
+        }
         Ok(())
+    }
+
+    pub fn write_bytes(&mut self, gpa: u64, data: &[u8]) -> Result<(), String> {
+        self.write_bytes_shared(gpa, data)
     }
 
     pub fn read_bytes(&self, gpa: u64, out: &mut [u8]) -> Result<(), String> {
@@ -101,7 +102,12 @@ impl GuestMemory {
                 self.len
             ));
         }
-        out.copy_from_slice(&self.as_slice()[off..end]);
+        // SAFETY: Range [off..end] is bounds-checked within `self.ptr..self.ptr + self.len`,
+        // `out` is a distinct host slice, and raw pointer copy avoids creating `&[u8]`
+        // over memory concurrently writable by WHPX vCPUs.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr.as_ptr().add(off), out.as_mut_ptr(), out.len());
+        }
         Ok(())
     }
 

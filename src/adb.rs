@@ -1,5 +1,6 @@
-//! ADB discovery, APK installation, and 1-click Gaming Debloat & Optimization engine.
+//! ADB discovery, APK installation, 1-click Gaming Debloat & Optimization, and deterministic live rotation.
 
+use crate::images::valkyr_data_dir;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,7 +51,7 @@ pub struct GamingOptimizeReport {
     pub ram_avail_after_mb: Option<u64>,
 }
 
-/// Locate `adb.exe` on `PATH`, `ANDROID_HOME`/`ANDROID_SDK_ROOT`, or common Windows directories.
+/// Locate `adb.exe` on `PATH`, `ANDROID_HOME`/`ANDROID_SDK_ROOT`, `valkyr_data_dir()`, or common dirs.
 pub fn find_adb() -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -60,7 +61,7 @@ pub fn find_adb() -> Option<PathBuf> {
             }
         }
     }
-    let mut candidates = Vec::new();
+    let mut candidates = vec![valkyr_data_dir().join("sdk").join("platform-tools").join("adb.exe")];
     for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Ok(sdk) = std::env::var(env_key) {
             candidates.push(PathBuf::from(sdk).join("platform-tools").join("adb.exe"));
@@ -79,21 +80,51 @@ pub fn find_adb() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Detect the first online `emulator-*` serial via `adb devices` (used by CLI helpers).
-pub fn first_running_emulator() -> Option<String> {
-    let adb = find_adb()?;
-    let out = Command::new(&adb)
+/// List all online `emulator-*` serials currently attached to `adb`.
+pub fn list_running_emulators() -> Vec<String> {
+    let Some(adb) = find_adb() else {
+        return Vec::new();
+    };
+    let Ok(out) = Command::new(&adb)
         .creation_flags(CREATE_NO_WINDOW)
         .arg("devices")
         .output()
-        .ok()?;
-    for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
-        let mut parts = line.split_whitespace();
-        if let (Some(serial), Some(state)) = (parts.next(), parts.next())
-            && serial.starts_with("emulator-")
-            && state == "device"
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (serial, state) = (parts.next()?, parts.next()?);
+            if serial.starts_with("emulator-") && state == "device" {
+                Some(serial.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Detect the first online `emulator-*` serial via `adb devices` (never returns USB physical phones).
+pub fn first_running_emulator() -> Option<String> {
+    list_running_emulators().into_iter().next()
+}
+
+/// Find an online `emulator-*` serial whose guest Android SDK version matches `api_level`.
+pub fn find_running_emulator_for_api(api_level: u32) -> Option<String> {
+    let adb = find_adb()?;
+    let target_sdk = api_level.to_string();
+    for serial in list_running_emulators() {
+        if let Ok(out) = Command::new(&adb)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-s", &serial, "shell", "getprop", "ro.build.version.sdk"])
+            .output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).trim() == target_sdk
         {
-            return Some(serial.to_string());
+            return Some(serial);
         }
     }
     None
@@ -104,27 +135,37 @@ pub fn install_apk(apk_path: &Path, target: Option<&str>) -> Result<String, Stri
     if !apk_path.is_file() {
         return Err(format!("APK file not found: {}", apk_path.display()));
     }
-    let mut cmd = Command::new(&adb);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    if let Some(serial) = target {
-        cmd.args(["-s", serial]);
-    }
-    let out = cmd
-        .arg("install")
-        .arg("-r")
+    let resolved;
+    let serial = match target {
+        Some(s) => s,
+        None => {
+            resolved = first_running_emulator().ok_or_else(|| {
+                "No running Android emulator found (launch Android first)".to_string()
+            })?;
+            &resolved
+        }
+    };
+    let out = Command::new(&adb)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-s", serial, "install", "-r"])
         .arg(apk_path)
         .output()
         .map_err(|e| format!("Failed to invoke adb: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if out.status.success() {
+    // Verify `Success` explicitly because some `adb` builds exit 0 on `Failure [INSTALL_FAILED_*]`.
+    if out.status.success() && stdout.contains("Success") {
         Ok(stdout.trim().to_string())
     } else {
-        Err(format!("adb install failed: {} {}", stdout.trim(), stderr.trim()))
+        Err(format!(
+            "adb install failed: {} {}",
+            stdout.trim(),
+            stderr.trim()
+        ))
     }
 }
 
-/// Apply MuMu/LDPlayer-style gaming optimization on a running Android instance via ADB:
+/// Apply MuMu/LDPlayer-style gaming optimization on a running Android emulator via ADB:
 /// - Disables ~30 non-essential Google/phone bloat packages for user 0 (reversible)
 /// - Keeps Google Play Store, Play Services, WebView, and ARM64 `libndk_translation` intact
 /// - Sets 0x UI animations, stay-awake while plugged in, and disables cloud backup/location/BT
@@ -139,11 +180,26 @@ pub fn restore_default_apps(target: Option<&str>) -> Result<GamingOptimizeReport
 
 fn run_gaming_profile(target: Option<&str>, debloat: bool) -> Result<GamingOptimizeReport, String> {
     let adb = find_adb().ok_or_else(|| "adb.exe not found in PATH or platform-tools".to_string())?;
+    let resolved;
+    let serial = match target {
+        Some(s) => s,
+        None => {
+            // Never run without `-s` (would accidentally target a user's USB-connected phone!).
+            resolved = first_running_emulator().ok_or_else(|| {
+                "No running Android emulator found (launch Android first)".to_string()
+            })?;
+            &resolved
+        }
+    };
     let pkg_list = GAMING_BLOAT_PACKAGES.join(" ");
+
+    // Pure POSIX shell MemAvailable parser (Android 11–14 Toybox does not ship `awk`!).
+    let mem_fn = "mem_kb() { while read -r k v _; do [ \"$k\" = \"MemAvailable:\" ] && { echo \"$v\"; return; }; done < /proc/meminfo; }";
 
     let script = if debloat {
         format!(
-            "MEM_BEFORE=$(awk '/MemAvailable/ {{print $2}}' /proc/meminfo); \
+            "{mem_fn}; \
+             MEM_BEFORE=$(mem_kb); \
              COUNT=0; \
              for p in {pkg_list}; do \
                if pm path \"$p\" >/dev/null 2>&1; then \
@@ -162,16 +218,17 @@ fn run_gaming_profile(target: Option<&str>, debloat: bool) -> Result<GamingOptim
              cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1; \
              bmgr enable false >/dev/null 2>&1; \
              sleep 1; \
-             MEM_AFTER=$(awk '/MemAvailable/ {{print $2}}' /proc/meminfo); \
+             MEM_AFTER=$(mem_kb); \
              echo \"VALKYR_OPT:$COUNT:$MEM_BEFORE:$MEM_AFTER\""
         )
     } else {
         format!(
-            "MEM_BEFORE=$(awk '/MemAvailable/ {{print $2}}' /proc/meminfo); \
+            "{mem_fn}; \
+             MEM_BEFORE=$(mem_kb); \
              COUNT=0; \
              for p in {pkg_list}; do \
                if pm path \"$p\" >/dev/null 2>&1; then \
-                 if pm enable \"$p\" >/dev/null 2>&1; then \
+                 if pm enable --user 0 \"$p\" >/dev/null 2>&1; then \
                    COUNT=$((COUNT+1)); \
                  fi; \
                fi; \
@@ -180,20 +237,18 @@ fn run_gaming_profile(target: Option<&str>, debloat: bool) -> Result<GamingOptim
              settings put global transition_animation_scale 1.0 >/dev/null 2>&1; \
              settings put global animator_duration_scale 1.0 >/dev/null 2>&1; \
              settings put global stay_on_while_plugged_in 0 >/dev/null 2>&1; \
+             settings put secure location_mode 3 >/dev/null 2>&1; \
+             settings put global bluetooth_on 1 >/dev/null 2>&1; \
              cmd power set-fixed-performance-mode-enabled false >/dev/null 2>&1; \
              bmgr enable true >/dev/null 2>&1; \
-             MEM_AFTER=$(awk '/MemAvailable/ {{print $2}}' /proc/meminfo); \
+             MEM_AFTER=$(mem_kb); \
              echo \"VALKYR_OPT:$COUNT:$MEM_BEFORE:$MEM_AFTER\""
         )
     };
 
-    let mut cmd = Command::new(&adb);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    if let Some(serial) = target {
-        cmd.args(["-s", serial]);
-    }
-    let out = cmd
-        .args(["shell", &script])
+    let out = Command::new(&adb)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-s", serial, "shell", &script])
         .output()
         .map_err(|e| format!("Failed to invoke adb: {e}"))?;
 
@@ -228,9 +283,10 @@ fn run_gaming_profile(target: Option<&str>, debloat: bool) -> Result<GamingOptim
     ))
 }
 
-/// Wait up to 90s for an emulator ADB target to finish booting (`sys.boot_completed = 1`),
-/// respecting `stop` cancellation, then apply a shell command and optionally install a queued APK
-/// (removing `apk_marker` ONLY after `adb install -r` succeeds).
+/// Wait up to 180s for an emulator ADB target to finish booting (`sys.boot_completed = 1`),
+/// respecting `stop` cancellation, then optionally install a queued APK (before `su -c` runs,
+/// retrying if PackageManager is still warming up, removing `marker` ONLY on `Success`) and
+/// finally apply `shell_cmd`.
 pub fn run_after_boot(
     console_port: u16,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -244,7 +300,7 @@ pub fn run_after_boot(
     std::thread::spawn(move || {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + Duration::from_secs(180);
         while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
             if let Ok(out) = Command::new(&adb_exe)
                 .creation_flags(CREATE_NO_WINDOW)
@@ -253,20 +309,36 @@ pub fn run_after_boot(
                 && out.status.success()
                 && String::from_utf8_lossy(&out.stdout).trim() == "1"
             {
-                let _ = Command::new(&adb_exe)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args(["-s", &serial, "shell", &shell_cmd])
-                    .output();
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                // Install pending Magisk Manager APK BEFORE running `shell_cmd` (which may invoke `su`).
                 if let Some((apk, marker)) = apk_and_marker
                     && apk.is_file()
-                    && let Ok(res) = Command::new(&adb_exe)
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .args(["-s", &serial, "install", "-r"])
-                        .arg(&apk)
-                        .output()
-                    && res.status.success()
                 {
-                    let _ = std::fs::remove_file(&marker);
+                    for _ in 0..3 {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Ok(res) = Command::new(&adb_exe)
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .args(["-s", &serial, "install", "-r"])
+                            .arg(&apk)
+                            .output()
+                            && res.status.success()
+                            && String::from_utf8_lossy(&res.stdout).contains("Success")
+                        {
+                            let _ = std::fs::remove_file(&marker);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
+                if !stop.load(Ordering::Acquire) && !shell_cmd.is_empty() {
+                    let _ = Command::new(&adb_exe)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args(["-s", &serial, "shell", &shell_cmd])
+                        .output();
                 }
                 return;
             }
@@ -275,14 +347,34 @@ pub fn run_after_boot(
     });
 }
 
+/// Query Android's live `SurfaceOrientation` (`0|1|2|3`) from `dumpsys input` / `dumpsys display`.
+fn query_surface_orientation(adb_exe: &Path, serial: &str) -> Option<u8> {
+    if let Ok(out) = Command::new(adb_exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-s", serial, "shell", "dumpsys input"])
+        .output()
+        && out.status.success()
+    {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        for line in txt.lines() {
+            if let Some(rest) = line.split("SurfaceOrientation:").nth(1)
+                && let Ok(v) = rest.trim().parse::<u8>()
+                && v <= 3
+            {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 /// Live-rotate a running Google Android Emulator instance deterministically to Portrait (`false`)
-/// or Landscape (`true`), accounting for whether the AVD's native framebuffer is landscape or portrait.
+/// or Landscape (`true`), accounting for the AVD's native framebuffer orientation AND exact
+/// current `SurfaceOrientation` so toggling back never flips the window 180° upside-down!
 pub fn set_live_orientation(console_port: u16, landscape: bool) -> Result<(), String> {
     let adb_exe = find_adb().ok_or_else(|| "adb.exe not found".to_string())?;
     let serial = format!("emulator-{console_port}");
 
-    // Detect native physical display orientation (`Physical size: WxH`) so rotation 0 vs 1
-    // maps accurately for both native-landscape (1920x1080) and native-portrait (1080x1920) AVDs.
     let native_landscape = Command::new(&adb_exe)
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-s", &serial, "shell", "wm size"])
@@ -298,28 +390,29 @@ pub fn set_live_orientation(console_port: u16, landscape: bool) -> Result<(), St
             let h: u32 = h_s.trim().parse().ok()?;
             Some(w > h)
         })
-        .unwrap_or(false);
+        .ok_or_else(|| "Failed to query Android display size via `wm size`".to_string())?;
 
-    let target_rot = if landscape == native_landscape { "0" } else { "1" };
+    let target_rot: u8 = if landscape == native_landscape { 0 } else { 1 };
+    let cur_rot: u8 = query_surface_orientation(&adb_exe, &serial).unwrap_or(0);
 
-    // Query current user_rotation so we only issue `emu rotate` when orientation actually differs.
-    let cur_rot = Command::new(&adb_exe)
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-s", &serial, "shell", "settings get system user_rotation"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    let rot_is_90 = cur_rot == "1" || cur_rot == "3";
-    let cur_is_landscape = if native_landscape { !rot_is_90 } else { rot_is_90 };
-
-    if cur_is_landscape != landscape {
-        let _ = Command::new(&adb_exe)
+    // `adb emu rotate` always steps +1 (90° CCW) mod 4. Step `(target - current) mod 4` times
+    // (e.g. 3 steps from 1 -> 0) so toggling Landscape <-> Portrait NEVER leaves the window upside-down!
+    let steps = (target_rot + 4 - (cur_rot % 4)) % 4;
+    for _ in 0..steps {
+        let rot_out = Command::new(&adb_exe)
             .creation_flags(CREATE_NO_WINDOW)
             .args(["-s", &serial, "emu", "rotate"])
-            .output();
+            .output()
+            .map_err(|e| format!("adb emu rotate failed: {e}"))?;
+        if !rot_out.status.success() {
+            return Err(format!(
+                "adb emu rotate failed: {}",
+                String::from_utf8_lossy(&rot_out.stderr).trim()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
     }
+
     let out = Command::new(&adb_exe)
         .creation_flags(CREATE_NO_WINDOW)
         .args([

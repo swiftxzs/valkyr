@@ -11,7 +11,6 @@ use crate::virtio::{VirtQueue, VirtioDevice};
 /// Base GPA for PCI BAR0 MMIO apertures (`0xC000_0000 .. 0xC100_0000`, 64 KiB per device).
 pub const PCI_MMIO_BASE: u64 = 0xC000_0000;
 pub const PCI_BAR0_SIZE: u64 = 0x0001_0000; // 64 KiB
-pub const PCI_MMIO_END: u64 = PCI_MMIO_BASE + 32 * PCI_BAR0_SIZE;
 
 // BAR0 sub-region layout advertised by VirtIO-PCI Modern capabilities.
 const BAR_COMMON_OFF: u64 = 0x0000;
@@ -82,9 +81,11 @@ impl PciFunction for PciHostBridge {
     }
 
     fn write_config(&mut self, reg: u8, data: &[u8]) {
-        if reg == 0x04 && data.len() >= 2 {
-            self.config[0x04] = data[0];
-            self.config[0x05] = data[1];
+        for (i, &b) in data.iter().enumerate() {
+            let off = (reg as usize) + i;
+            if off == 0x04 || off == 0x05 {
+                self.config[off] = b;
+            }
         }
     }
 }
@@ -173,6 +174,27 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
             queues: (0..num_queues).map(|_| VirtQueue::new(256)).collect(),
             isr_status: 0,
             has_pump,
+        }
+    }
+
+    #[inline]
+    fn mem_space_enabled(&self) -> bool {
+        (self.config[0x04] & 0x02) != 0
+    }
+
+    #[inline]
+    fn intx_disabled(&self) -> bool {
+        (u16::from_le_bytes([self.config[0x04], self.config[0x05]]) & (1 << 10)) != 0
+    }
+
+    fn reset_device(&mut self) {
+        self.device_feature_sel = 0;
+        self.driver_feature_sel = 0;
+        self.driver_features = 0;
+        self.queue_sel = 0;
+        self.isr_status = 0;
+        for q in &mut self.queues {
+            q.reset();
         }
     }
 
@@ -292,28 +314,38 @@ impl<D: VirtioDevice> VirtioPciDevice<D> {
                 }
             }
             0x14 => {
-                let v = data[0];
-                self.status = v;
-                if v == 0 {
-                    self.isr_status = 0;
-                    for q in &mut self.queues {
-                        q.ready = false;
-                        q.size = 0;
-                        q.last_avail_idx = 0;
+                if !data.is_empty() {
+                    let v = data[0];
+                    self.status = v;
+                    if v == 0 {
+                        self.reset_device();
                     }
+                }
+                // Handle 32-bit writes covering both status (0x14), config_gen (0x15),
+                // and queue_select (0x16..0x18).
+                if data.len() >= 4 {
+                    self.queue_sel = u16::from_le_bytes([data[2], data[3]]);
                 }
             }
             0x16 => self.queue_sel = read_u16(data),
             0x18 => {
                 if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    q.size = read_u16(data).min(q.max_size);
+                    let sz = read_u16(data);
+                    if sz == 0 || (sz <= q.max_size && sz.is_power_of_two()) {
+                        q.size = sz;
+                    }
                 }
             }
             0x1C => {
                 if let Some(q) = self.queues.get_mut(self.queue_sel as usize) {
-                    q.ready = read_u16(data) != 0;
-                    if q.ready && q.size == 0 {
-                        q.size = q.max_size;
+                    let enable = read_u16(data) != 0;
+                    if enable {
+                        if q.size == 0 {
+                            q.size = q.max_size;
+                        }
+                        q.ready = q.size > 0 && q.size.is_power_of_two();
+                    } else {
+                        q.ready = false;
                     }
                 }
             }
@@ -416,9 +448,13 @@ impl<D: VirtioDevice> PciFunction for VirtioPciDevice<D> {
 
     fn write_config(&mut self, reg: u8, data: &[u8]) {
         match reg {
-            0x04 if data.len() >= 2 => {
-                self.config[0x04] = data[0];
-                self.config[0x05] = data[1];
+            0x04 | 0x05 => {
+                for (i, &b) in data.iter().enumerate() {
+                    let off = (reg as usize) + i;
+                    if off == 0x04 || off == 0x05 {
+                        self.config[off] = b;
+                    }
+                }
             }
             0x10 if data.len() == 4 => {
                 let val = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
@@ -427,9 +463,7 @@ impl<D: VirtioDevice> PciFunction for VirtioPciDevice<D> {
                 } else {
                     self.bar0_sizing_lo = false;
                     let aligned = (val & !(PCI_BAR0_SIZE as u32 - 1)) as u64;
-                    if aligned != 0 {
-                        self.bar0_base = (self.bar0_base & 0xFFFF_FFFF_0000_0000) | aligned;
-                    }
+                    self.bar0_base = (self.bar0_base & 0xFFFF_FFFF_0000_0000) | aligned;
                     let lo = ((self.bar0_base as u32) & !0xF) | 0x04;
                     self.config[0x10..0x14].copy_from_slice(&lo.to_le_bytes());
                 }
@@ -453,7 +487,11 @@ impl<D: VirtioDevice> PciFunction for VirtioPciDevice<D> {
     }
 
     fn bar0_range(&self) -> Option<(u64, u64)> {
-        Some((self.bar0_base, self.bar0_base + PCI_BAR0_SIZE))
+        if self.bar0_base == 0 || !self.mem_space_enabled() {
+            return None;
+        }
+        let end = self.bar0_base.checked_add(PCI_BAR0_SIZE)?;
+        Some((self.bar0_base, end))
     }
 
     fn read_bar0(&mut self, offset: u64, out: &mut [u8]) {
@@ -504,7 +542,7 @@ impl<D: VirtioDevice> PciFunction for VirtioPciDevice<D> {
             }
             if raised {
                 self.isr_status |= 1;
-                return Some(self.gsi);
+                return (!self.intx_disabled()).then_some(self.gsi);
             }
             None
         } else if offset >= BAR_DEVICE_OFF {
@@ -525,13 +563,13 @@ impl<D: VirtioDevice> PciFunction for VirtioPciDevice<D> {
             && self.device.queue_notify(0, q, mem)
         {
             self.isr_status |= 1;
-            return Some(self.gsi);
+            return (!self.intx_disabled()).then_some(self.gsi);
         }
         None
     }
 
     fn pending_irq(&self) -> Option<u8> {
-        (self.isr_status != 0).then_some(self.gsi)
+        (self.isr_status != 0 && !self.intx_disabled()).then_some(self.gsi)
     }
 }
 
@@ -610,7 +648,9 @@ impl PciBus {
     }
 
     pub fn handles_mmio(&self, gpa: u64) -> bool {
-        (PCI_MMIO_BASE..PCI_MMIO_END).contains(&gpa)
+        self.devices
+            .iter()
+            .any(|dev| dev.bar0_range().is_some_and(|(s, e)| (s..e).contains(&gpa)))
     }
 
     pub fn read_mmio(&mut self, gpa: u64, out: &mut [u8]) -> bool {

@@ -176,7 +176,8 @@ unsafe impl Send for Gfx3dBackend {}
 
 impl Gfx3dBackend {
     pub fn new(width: u32, height: u32, fb: Arc<SharedFramebuffer>, telemetry: Arc<VmTelemetry>) -> Self {
-        let native_gfxstream_loaded = probe_gfxstream_dll().is_some();
+        // Keep VirtIO-GPU in pure 2D scanout mode until native 3D command dispatch is wired,
+        // so guests never get steered into no-op 3D stubs simply because a runtime DLL is on disk.
         Self {
             width,
             height,
@@ -186,7 +187,7 @@ impl Gfx3dBackend {
             contexts: HashMap::new(),
             active_scanout_res: 0,
             submitted_3d_cmds: 0,
-            native_gfxstream_loaded,
+            native_gfxstream_loaded: false,
             _native_handle: std::ptr::null_mut(),
         }
     }
@@ -289,6 +290,7 @@ impl Gfx3dBackend {
         offset: u64,
         mem: &GuestMemory,
     ) -> bool {
+        const MAX_BACKING_BYTES: usize = 64 * 1024 * 1024;
         let Some(res) = self.resources.get_mut(&id) else {
             return false;
         };
@@ -296,16 +298,30 @@ impl Gfx3dBackend {
             return true;
         }
 
-        // Flatten guest scatter-gather backing pages for the requested transfer range.
-        let stride = (res.width as usize) * 4;
-        let mut flat = Vec::new();
+        // Pre-validate and bound guest scatter-gather backing pages before allocating.
+        let mut total_backing = 0usize;
         for seg in &res.backing {
-            let mut tmp = vec![0u8; seg.len as usize];
-            if mem.read_bytes(seg.gpa, &mut tmp).is_ok() {
-                flat.extend_from_slice(&tmp);
+            let Some(next) = total_backing.checked_add(seg.len as usize) else {
+                return false;
+            };
+            if next > MAX_BACKING_BYTES {
+                return false;
             }
+            total_backing = next;
+        }
+        let mut flat = vec![0u8; total_backing];
+        let mut flat_off = 0usize;
+        for seg in &res.backing {
+            let len = seg.len as usize;
+            if mem.read_bytes(seg.gpa, &mut flat[flat_off..flat_off + len]).is_err() {
+                return false;
+            }
+            flat_off += len;
         }
 
+        let Some(stride) = (res.width as usize).checked_mul(4) else {
+            return false;
+        };
         let swap_rb = matches!(
             res.format,
             VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM | VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM
@@ -315,17 +331,36 @@ impl Gfx3dBackend {
             VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM | VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM
         );
 
-        let src_base = offset as usize;
+        let Ok(src_base) = usize::try_from(offset) else {
+            return false;
+        };
+        let copy_w = (w as usize).min((res.width as usize).saturating_sub(x as usize));
+        let Some(row_bytes) = copy_w.checked_mul(4) else {
+            return false;
+        };
+        let Some(x_bytes) = (x as usize).checked_mul(4) else {
+            return false;
+        };
+
         for row in 0..h {
-            let dst_y = y.saturating_add(row) as usize;
+            let Some(dst_y) = y.checked_add(row).map(|v| v as usize) else {
+                break;
+            };
             if dst_y >= res.height as usize {
                 break;
             }
-            let copy_w = (w as usize).min((res.width as usize).saturating_sub(x as usize));
-            let row_bytes = copy_w * 4;
-            let dst_off = dst_y * stride + (x as usize) * 4;
-            let src_off = src_base + (row as usize) * stride;
-            if src_off + row_bytes > flat.len() || dst_off + row_bytes > res.pixels.len() {
+            let Some(dst_off) = dst_y.checked_mul(stride).and_then(|v| v.checked_add(x_bytes)) else {
+                continue;
+            };
+            let Some(src_off) = (row as usize)
+                .checked_mul(stride)
+                .and_then(|v| src_base.checked_add(v))
+            else {
+                continue;
+            };
+            if src_off.checked_add(row_bytes).is_none_or(|e| e > flat.len())
+                || dst_off.checked_add(row_bytes).is_none_or(|e| e > res.pixels.len())
+            {
                 continue;
             }
             for px in 0..copy_w {
@@ -367,13 +402,13 @@ impl Gfx3dBackend {
         let dst_h = self.fb.height as usize;
         let copy_w = dst_w.min(res.width as usize);
         let copy_h = dst_h.min(res.height as usize);
-        let dst_slice = self.fb.pixels_mut_raw();
+        let fb_bytes = self.fb.pixel_bytes();
         for row in 0..copy_h {
             let s_off = row * (res.width as usize) * 4;
             let d_off = row * dst_w * 4;
             let bytes = copy_w * 4;
-            if s_off + bytes <= res.pixels.len() && d_off + bytes <= dst_slice.len() {
-                dst_slice[d_off..d_off + bytes].copy_from_slice(&res.pixels[s_off..s_off + bytes]);
+            if s_off + bytes <= res.pixels.len() && d_off + bytes <= fb_bytes {
+                self.fb.write_rgba_slice(d_off, &res.pixels[s_off..s_off + bytes]);
             }
         }
         self.telemetry.frames.fetch_add(1, Ordering::Release);

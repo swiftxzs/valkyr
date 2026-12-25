@@ -1,6 +1,6 @@
 [package]
 name = "valkyr"
-version = "0.4.13"
+version = "0.5.0"
 edition = "2024"
 description = "Valkyr — Pure-Rust Windows Android emulator & WHPX + Vulkan runtime"
 license = "MIT"
@@ -18,8 +18,11 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
     "Win32_System_Hypervisor",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

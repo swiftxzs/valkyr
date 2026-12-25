@@ -99,7 +99,29 @@ impl Serial16550 {
                 }
                 lsr
             }
-            (6, _) => 0xB0, // DCD | DSR | CTS
+            (6, _) => {
+                if (self.mcr & 0x10) != 0 {
+                    // Loopback mode: mirror MCR control outputs onto MSR status bits:
+                    // CTS (bit 4) <- RTS (bit 1), DSR (bit 5) <- DTR (bit 0),
+                    // RI  (bit 6) <- OUT1 (bit 2), DCD (bit 7) <- OUT2 (bit 3).
+                    let mut msr = 0u8;
+                    if (self.mcr & 0x02) != 0 {
+                        msr |= 0x10;
+                    }
+                    if (self.mcr & 0x01) != 0 {
+                        msr |= 0x20;
+                    }
+                    if (self.mcr & 0x04) != 0 {
+                        msr |= 0x40;
+                    }
+                    if (self.mcr & 0x08) != 0 {
+                        msr |= 0x80;
+                    }
+                    msr
+                } else {
+                    0xB0 // DCD | DSR | CTS
+                }
+            }
             (7, _) => self.scr,
             _ => 0,
         }

@@ -159,9 +159,14 @@ pub fn load_linux_bzimage(
     let initrd_max = u32::from_le_bytes(bzimage[0x22C..0x230].try_into().unwrap()) as u64;
 
     let ram_len = mem.len() as u64;
+    let low_ram_top = ram_len.min(0xC000_0000);
+    let kernel_footprint = init_size.max(bzimage.len() as u64);
     let kernel_load_gpa = if relocatable
         && pref_address >= KERNEL_LOAD_GPA
-        && pref_address + init_size.max(bzimage.len() as u64) + 0x0100_0000 < ram_len
+        && pref_address
+            .checked_add(kernel_footprint)
+            .and_then(|v| v.checked_add(0x0100_0000))
+            .is_some_and(|end| end < low_ram_top)
     {
         pref_address
     } else {
@@ -186,20 +191,27 @@ pub fn load_linux_bzimage(
 
     // Populate boot_params fields.
     mem.write_u64(BOOT_PARAMS_GPA + 0x070, RSDP_GPA)?; // acpi_rsdp_addr (Linux 4.19+/6.1+)
+    mem.write_u32(BOOT_PARAMS_GPA + 0x0C8, 0)?; // ext_cmd_line_ptr (high 32 bits of cmdline)
     mem.write_bytes(BOOT_PARAMS_GPA + 0x210, &[0xFF])?; // type_of_loader = custom
     mem.write_bytes(BOOT_PARAMS_GPA + 0x211, &[0x81])?; // loadflags: LOADED_HIGH | CAN_USE_HEAP
     mem.write_u16(BOOT_PARAMS_GPA + 0x224, 0xFE00)?; // heap_end_ptr
     mem.write_u32(BOOT_PARAMS_GPA + 0x228, CMDLINE_GPA as u32)?; // cmd_line_ptr
-    mem.write_u32(BOOT_PARAMS_GPA + 0x22C, 0)?; // ext_cmd_line_ptr
 
     // Place initrd safely above the decompressed kernel footprint (`kernel_load_gpa + init_size`).
     if let Some(rd) = initrd {
-        let min_rd_gpa = (kernel_load_gpa + init_size.max(payload.len() as u64) + 0x0020_0000)
-            .div_ceil(0x1000)
-            * 0x1000;
-        let max_top = ram_len.min(initrd_max.max(0x3FFF_FFFF)).min(0xBFFF_0000);
+        let min_rd_gpa = kernel_load_gpa
+            .checked_add(init_size.max(payload.len() as u64))
+            .and_then(|v| v.checked_add(0x0020_0000))
+            .and_then(|v| v.checked_next_multiple_of(0x1000))
+            .ok_or_else(|| "initrd base address overflow".to_string())?;
+        let initrd_limit = if initrd_max == 0 {
+            0x37FF_FFFF
+        } else {
+            initrd_max
+        };
+        let max_top = low_ram_top.min(initrd_limit).min(0xBFFF_0000);
         let rd_len = rd.len() as u64;
-        if min_rd_gpa + rd_len > max_top {
+        if min_rd_gpa.checked_add(rd_len).is_none_or(|end| end > max_top) {
             return Err(format!(
                 "Insufficient guest RAM ({} MiB) for kernel init_size ({:#x}) + initrd ({} bytes); use --ram-mb 512 or higher",
                 ram_len / (1024 * 1024),
@@ -217,7 +229,6 @@ pub fn load_linux_bzimage(
     //   0: 0x0000_0000 .. 0x0009_FC00  (usable low RAM)
     //   1: 0x0009_FC00 .. 0x0010_0000  (reserved EBDA + ACPI BIOS ROM 0xE0000..0xFFFFF)
     //   2: 0x0010_0000 .. min(ram, 3G) (usable high RAM below MMIO hole 0xC000_0000)
-    let low_ram_top = ram_len.min(0xC000_0000);
     mem.write_bytes(BOOT_PARAMS_GPA + 0x1E8, &[3])?; // e820_entries = 3
     // Entry 0
     mem.write_u64(BOOT_PARAMS_GPA + 0x2D0, 0)?;

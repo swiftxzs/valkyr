@@ -122,68 +122,122 @@ impl VirtioBlk {
         if chain.len() < 2 {
             return 0;
         }
-        // First descriptor: 16-byte virtio_blk_outhdr (type: u32, reserved: u32, sector: u64).
+        // First descriptor: 16-byte device-readable virtio_blk_outhdr (type: u32, reserved: u32, sector: u64).
         let hdr_desc = chain[0];
-        if hdr_desc.len < 16 {
+        if hdr_desc.is_write_only() || hdr_desc.len < 16 {
             return 0;
         }
-        let (Ok(req_type), Ok(sector)) = (
-            mem.read_u32(hdr_desc.addr),
-            mem.read_u64(hdr_desc.addr + 8),
-        ) else {
+        let Some(sector_gpa) = hdr_desc.addr.checked_add(8) else {
+            return 0;
+        };
+        let (Ok(req_type), Ok(sector)) = (mem.read_u32(hdr_desc.addr), mem.read_u64(sector_gpa))
+        else {
             return 0;
         };
 
         // Last descriptor: 1-byte device-writable status byte.
         let status_desc = *chain.last().unwrap();
+        if !status_desc.is_write_only() || status_desc.len < 1 {
+            return 0;
+        }
         let data_descs = &chain[1..chain.len() - 1];
+        let capacity_bytes = self.capacity_sectors.saturating_mul(SECTOR_SIZE);
 
         let mut status = VIRTIO_BLK_S_IOERR;
         let mut bytes_written = 1u32;
+        let mut chunk = [0u8; 64 * 1024];
 
         match req_type {
             VIRTIO_BLK_T_IN => {
-                if let Some(ref mut file) = self.file {
-                    let byte_off = sector.saturating_mul(SECTOR_SIZE);
-                    if file.seek(SeekFrom::Start(byte_off)).is_ok() {
-                        let mut ok = true;
-                        let mut total = 0u32;
-                        for d in data_descs {
-                            let mut buf = vec![0u8; d.len as usize];
-                            if file.read_exact(&mut buf).is_err()
-                                || mem.write_bytes(d.addr, &buf).is_err()
+                let total_bytes = data_descs.iter().try_fold(0u64, |acc, d| {
+                    if !d.is_write_only() {
+                        return None;
+                    }
+                    acc.checked_add(u64::from(d.len))
+                });
+                if let (Some(file), Some(byte_off), Some(total)) = (
+                    self.file.as_mut(),
+                    sector.checked_mul(SECTOR_SIZE),
+                    total_bytes,
+                ) && byte_off
+                    .checked_add(total)
+                    .is_some_and(|end| end <= capacity_bytes)
+                    && file.seek(SeekFrom::Start(byte_off)).is_ok()
+                {
+                    let mut ok = true;
+                    let mut written_data = 0u32;
+                    for d in data_descs {
+                        let mut rem = d.len as usize;
+                        let mut dst_gpa = d.addr;
+                        while rem > 0 {
+                            let step = rem.min(chunk.len());
+                            if file.read_exact(&mut chunk[..step]).is_err()
+                                || mem.write_bytes(dst_gpa, &chunk[..step]).is_err()
                             {
                                 ok = false;
                                 break;
                             }
-                            total = total.saturating_add(d.len);
+                            let Some(next_gpa) = dst_gpa.checked_add(step as u64) else {
+                                ok = false;
+                                break;
+                            };
+                            dst_gpa = next_gpa;
+                            rem -= step;
                         }
-                        if ok {
-                            status = VIRTIO_BLK_S_OK;
-                            bytes_written = total.saturating_add(1);
+                        if !ok {
+                            break;
                         }
+                        written_data = written_data.saturating_add(d.len);
+                    }
+                    if ok {
+                        status = VIRTIO_BLK_S_OK;
+                        bytes_written = written_data.saturating_add(1);
                     }
                 }
             }
             VIRTIO_BLK_T_OUT => {
+                let total_bytes = data_descs.iter().try_fold(0u64, |acc, d| {
+                    if d.is_write_only() {
+                        return None;
+                    }
+                    acc.checked_add(u64::from(d.len))
+                });
                 if self.read_only {
                     status = VIRTIO_BLK_S_IOERR;
-                } else if let Some(ref mut file) = self.file {
-                    let byte_off = sector.saturating_mul(SECTOR_SIZE);
-                    if file.seek(SeekFrom::Start(byte_off)).is_ok() {
-                        let mut ok = true;
-                        for d in data_descs {
-                            let mut buf = vec![0u8; d.len as usize];
-                            if mem.read_bytes(d.addr, &mut buf).is_err()
-                                || file.write_all(&buf).is_err()
+                } else if let (Some(file), Some(byte_off), Some(total)) = (
+                    self.file.as_mut(),
+                    sector.checked_mul(SECTOR_SIZE),
+                    total_bytes,
+                ) && byte_off
+                    .checked_add(total)
+                    .is_some_and(|end| end <= capacity_bytes)
+                    && file.seek(SeekFrom::Start(byte_off)).is_ok()
+                {
+                    let mut ok = true;
+                    for d in data_descs {
+                        let mut rem = d.len as usize;
+                        let mut src_gpa = d.addr;
+                        while rem > 0 {
+                            let step = rem.min(chunk.len());
+                            if mem.read_bytes(src_gpa, &mut chunk[..step]).is_err()
+                                || file.write_all(&chunk[..step]).is_err()
                             {
                                 ok = false;
                                 break;
                             }
+                            let Some(next_gpa) = src_gpa.checked_add(step as u64) else {
+                                ok = false;
+                                break;
+                            };
+                            src_gpa = next_gpa;
+                            rem -= step;
                         }
-                        if ok {
-                            status = VIRTIO_BLK_S_OK;
+                        if !ok {
+                            break;
                         }
+                    }
+                    if ok {
+                        status = VIRTIO_BLK_S_OK;
                     }
                 }
             }
@@ -197,7 +251,9 @@ impl VirtioBlk {
                 }
             }
             VIRTIO_BLK_T_GET_ID => {
-                if let Some(d) = data_descs.first() {
+                if let Some(d) = data_descs.first()
+                    && d.is_write_only()
+                {
                     let n = (d.len as usize).min(self.serial_id.len());
                     if mem.write_bytes(d.addr, &self.serial_id[..n]).is_ok() {
                         status = VIRTIO_BLK_S_OK;

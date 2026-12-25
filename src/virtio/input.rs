@@ -100,13 +100,25 @@ impl SharedInput {
         self.buttons.load(Ordering::Relaxed)
     }
 
+    /// Drop complete `SYN_REPORT`-delimited frames from the front until queue length <= `target`.
+    fn drain_whole_frames(q: &mut VecDeque<InputEvent>, target: usize) {
+        while q.len() > target {
+            if let Some(pos) = q.iter().position(|e| e.kind == EV_SYN && e.code == SYN_REPORT) {
+                q.drain(..=pos);
+            } else {
+                q.clear();
+                break;
+            }
+        }
+    }
+
     /// Push a touch/pointer sample into both fast cursor register and evdev multitouch stream.
     pub fn push_touch(&self, x: u16, y: u16, down: bool, pressed_changed: bool) {
         self.set_cursor(x, y);
         self.set_buttons(u32::from(down));
         if let Ok(mut q) = self.evdev_queue.lock() {
             if q.len() > 512 {
-                q.drain(..128);
+                Self::drain_whole_frames(&mut q, 384);
             }
             if pressed_changed {
                 q.push_back(InputEvent {
@@ -159,7 +171,7 @@ impl SharedInput {
     pub fn push_key(&self, linux_code: u16, down: bool) {
         if let Ok(mut q) = self.evdev_queue.lock() {
             if q.len() > 512 {
-                q.drain(..128);
+                Self::drain_whole_frames(&mut q, 384);
             }
             q.push_back(InputEvent {
                 kind: EV_KEY,
@@ -200,6 +212,13 @@ impl SharedInput {
         self.evdev_queue.lock().ok()?.pop_front()
     }
 
+    pub fn push_event_front(&self, ev: InputEvent) {
+        if let Ok(mut q) = self.evdev_queue.lock() {
+            q.push_front(ev);
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn has_pending_events(&self) -> bool {
         self.evdev_queue
             .lock()
@@ -263,6 +282,7 @@ pub struct VirtioInput {
     shared: Arc<SharedInput>,
     select: u8,
     subsel: u8,
+    demo_cursor_compat: bool,
 }
 
 impl VirtioInput {
@@ -271,9 +291,22 @@ impl VirtioInput {
             shared,
             select: VIRTIO_INPUT_CFG_UNSET,
             subsel: 0,
+            demo_cursor_compat: true,
         }
     }
 
+    /// PCI VirtIO-Input constructor for real Linux/Android guests where `VIRTIO_INPUT_CFG_UNSET`
+    /// must report `size = 0` (`cfg[2] == 0`) cleanly.
+    pub fn new_pci(shared: Arc<SharedInput>) -> Self {
+        Self {
+            shared,
+            select: VIRTIO_INPUT_CFG_UNSET,
+            subsel: 0,
+            demo_cursor_compat: false,
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn has_pending_events(&self) -> bool {
         self.shared.has_pending_events()
     }
@@ -285,10 +318,12 @@ impl VirtioInput {
 
         match self.select {
             VIRTIO_INPUT_CFG_UNSET => {
-                // Fast direct cursor/touch register at MMIO + 0x100 when select == UNSET
-                // (preserves zero-overhead bare-metal demo guest compatibility).
-                cfg[0..4].copy_from_slice(&self.shared.packed_cursor().to_le_bytes());
-                cfg[4..8].copy_from_slice(&self.shared.buttons().to_le_bytes());
+                if self.demo_cursor_compat {
+                    // Fast direct cursor/touch register at MMIO + 0x100 when select == UNSET
+                    // (preserves zero-overhead bare-metal demo guest compatibility).
+                    cfg[0..4].copy_from_slice(&self.shared.packed_cursor().to_le_bytes());
+                    cfg[4..8].copy_from_slice(&self.shared.buttons().to_le_bytes());
+                }
             }
             VIRTIO_INPUT_CFG_ID_NAME => {
                 let name = b"DroidVM Multi-Touch & Keyboard";
@@ -431,23 +466,19 @@ impl VirtioDevice for VirtioInput {
         }
 
         let mut completed = false;
-        while self.shared.has_pending_events() {
+        while let Some(ev) = self.shared.pop_event() {
             let Some(head) = queue.pop_avail(mem) else {
-                break;
-            };
-            let Some(ev) = self.shared.pop_event() else {
+                self.shared.push_event_front(ev);
                 break;
             };
             let chain = queue.read_chain(head, mem);
-            if let Some(d) = chain.first() {
-                let mut pkt = [0u8; 8];
-                pkt[0..2].copy_from_slice(&ev.kind.to_le_bytes());
-                pkt[2..4].copy_from_slice(&ev.code.to_le_bytes());
-                pkt[4..8].copy_from_slice(&ev.value.to_le_bytes());
-                let _ = mem.write_bytes(d.addr, &pkt);
-                queue.push_used(head, 8, mem);
-                completed = true;
-            }
+            let mut pkt = [0u8; 8];
+            pkt[0..2].copy_from_slice(&ev.kind.to_le_bytes());
+            pkt[2..4].copy_from_slice(&ev.code.to_le_bytes());
+            pkt[4..8].copy_from_slice(&ev.value.to_le_bytes());
+            let written = super::queue::write_to_writable(&chain, &pkt, mem);
+            queue.push_used(head, written, mem);
+            completed = true;
         }
         completed
     }

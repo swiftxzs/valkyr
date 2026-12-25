@@ -19,38 +19,36 @@ static GPU_PREF_SET: OnceLock<()> = OnceLock::new();
 
 /// Register `emulator.exe` and `qemu-system-x86_64.exe` in Windows 11's DirectX
 /// `UserGpuPreferences` with `GpuPreference=2;SwapEffectUpgradeEnable=1;` once per session
-/// off the UI thread so hybrid laptops ALWAYS render Android on the discrete GPU!
+/// synchronously (<5ms) BEFORE spawning `emulator.exe` so hybrid laptops ALWAYS pick the dGPU
+/// even on the very first launch!
 fn ensure_high_perf_gpu_preference(emulator_exe: &Path) {
-    let exe_owned = emulator_exe.to_path_buf();
     GPU_PREF_SET.get_or_init(|| {
-        std::thread::spawn(move || {
-            let mut targets = vec![exe_owned.clone()];
-            if let Some(emu_dir) = exe_owned.parent() {
-                let qemu = emu_dir
-                    .join("qemu")
-                    .join("windows-x86_64")
-                    .join("qemu-system-x86_64.exe");
-                if qemu.is_file() {
-                    targets.push(qemu);
-                }
+        let mut targets = vec![emulator_exe.to_path_buf()];
+        if let Some(emu_dir) = emulator_exe.parent() {
+            let qemu = emu_dir
+                .join("qemu")
+                .join("windows-x86_64")
+                .join("qemu-system-x86_64.exe");
+            if qemu.is_file() {
+                targets.push(qemu);
             }
-            for exe in targets {
-                let _ = Command::new("reg.exe")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args([
-                        "add",
-                        r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences",
-                        "/v",
-                        &exe.to_string_lossy(),
-                        "/t",
-                        "REG_SZ",
-                        "/d",
-                        "GpuPreference=2;SwapEffectUpgradeEnable=1;",
-                        "/f",
-                    ])
-                    .output();
-            }
-        });
+        }
+        for exe in targets {
+            let _ = Command::new("reg.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences",
+                    "/v",
+                    &exe.to_string_lossy(),
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    "GpuPreference=2;SwapEffectUpgradeEnable=1;",
+                    "/f",
+                ])
+                .output();
+        }
     });
 }
 
@@ -247,8 +245,7 @@ pub fn build_gfxstream_avd_command(
         };
         let legacy_dir = avd_home.join(format!("{legacy_name}.avd"));
         let legacy_ini = avd_home.join(format!("{legacy_name}.ini"));
-        if legacy_dir.exists() {
-            let _ = fs::rename(&legacy_dir, &avd_dir);
+        if legacy_dir.exists() && fs::rename(&legacy_dir, &avd_dir).is_ok() {
             let _ = fs::remove_file(&legacy_ini);
         }
     }
@@ -277,7 +274,7 @@ pub fn build_gfxstream_avd_command(
 
     if let Some(emu_dir) = emulator_exe.parent() {
         let emu_link = sdk_root.join("emulator");
-        let _ = ensure_junction(&emu_link, emu_dir);
+        ensure_junction(&emu_link, emu_dir)?;
     }
 
     let playstore_enabled = opts.flavor == ImageFlavor::PlayStore;
@@ -305,23 +302,21 @@ pub fn build_gfxstream_avd_command(
 
     let dp = opts.device_profile;
 
-    // Detect if VM hardware configuration (resolution, orientation, vCPUs, RAM, FPS, or spoofed
-    // phone profile) changed since the last launch of this AVD, or if the saved Quick-Boot
-    // snapshot is dirty/corrupted (e.g., force-killed mid-save or empty GPU `textures.bin`).
-    // In either case, clear only `snapshots/default_boot` (preserving `userdata-qemu.img`, apps,
-    // and Play Store logins) and cold-boot once so a healthy matching snapshot is saved.
+    // Detect if VM hardware configuration (resolution, orientation, vCPUs, RAM, FPS, navbar)
+    // changed since the last launch of this AVD, or if the saved Quick-Boot snapshot is
+    // dirty/corrupted (e.g., force-killed mid-save or empty GPU `textures.bin`).
+    // Note: `dp.slug()` is intentionally excluded because unrooted `-prop ro.product.*` is
+    // ignored by Google's emulator and rooted `resetprop` applies dynamically after boot.
     let vm_sig = format!(
-        "{skin_spec}|{}|{}|{}|{}|mk1",
+        "{skin_spec}|{}|{}|{}|mk1",
         opts.cpus,
         opts.ram_mb,
         opts.fps.clamp(30, 240),
-        dp.slug()
     );
     let sig_marker = avd_dir.join(".valkyr_vm_sig");
     let prev_sig = fs::read_to_string(&sig_marker).ok();
     let vm_sig_changed = prev_sig.as_deref().map(str::trim) != Some(vm_sig.as_str());
-    let _ = fs::write(&sig_marker, &vm_sig);
-    let snapshot_corrupt = !opts.cold_boot && is_quickboot_snapshot_corrupt(&avd_dir);
+    let snapshot_corrupt = is_quickboot_snapshot_corrupt(&avd_dir);
 
     let ini_path = avd_home.join(format!("{avd_name}.ini"));
     let ini_body = format!(
@@ -397,15 +392,24 @@ pub fn build_gfxstream_avd_command(
     fs::write(&cfg_path, cfg_body)
         .map_err(|e| format!("Failed to write {}: {e}", cfg_path.display()))?;
 
-    let console_port = if opts.adb_port > 5554 && opts.adb_port % 2 == 1 {
-        opts.adb_port - 1
-    } else {
-        5554
-    };
+    let console_port = normalize_emulator_console_port(opts.adb_port)?;
 
     // Finalize any staged Magisk ramdisk swap / unroot restore and check if a one-shot
     // Cold Boot is needed for this AVD so Quick-Boot snapshots don't skip the updated ramdisk.img.
     let magisk_force_cold = crate::magisk::prepare_before_launch(&installed.dir, &avd_dir);
+
+    // Always delete stale/corrupt `snapshots/default_boot` whenever hardware config, Magisk
+    // ramdisk, or snapshot health requires a refresh (even on `--cold-boot` so a later
+    // Quick-Boot launch can never reload a mismatched or pre-root snapshot!).
+    let needs_snapshot_reset = magisk_force_cold || vm_sig_changed || snapshot_corrupt;
+    let snap_dir = avd_dir.join("snapshots").join("default_boot");
+    let mut snapshot_cleaned = true;
+    if needs_snapshot_reset && snap_dir.exists() {
+        snapshot_cleaned = fs::remove_dir_all(&snap_dir).is_ok();
+    }
+    if snapshot_cleaned && !opts.cold_boot {
+        let _ = fs::write(&sig_marker, &vm_sig);
+    }
 
     let mut cmd = Command::new(emulator_exe);
     // Above-normal process priority keeps guest vCPUs scheduled on high-clock P-cores,
@@ -434,32 +438,33 @@ pub fn build_gfxstream_avd_command(
             "-no-boot-anim",
             "-no-metrics",
             "-prop",
-            &format!("ro.product.model={}", dp.model().replace(' ', "_")),
-            "-prop",
-            &format!("ro.product.manufacturer={}", dp.manufacturer()),
-            "-prop",
-            &format!("ro.product.brand={}", dp.brand()),
-            "-prop",
-            &format!("ro.product.device={}", dp.device_code()),
-            "-prop",
-            &format!("ro.product.name={}", dp.product_name()),
-            "-prop",
-            &format!("persist.sys.device_name={}", dp.friendly_name().replace(' ', "_")),
-            "-prop",
             "qemu.hw.mainkeys=1",
         ]);
     if opts.cold_boot {
         cmd.args(["-no-snapshot-load", "-no-snapshot-save"]);
-    } else if magisk_force_cold || vm_sig_changed || snapshot_corrupt {
-        // Remove stale/corrupt `default_boot` snapshot (never touches userdata/apps) and cold-boot
-        // once so the emulator boots cleanly and saves a fresh, matching Quick-Boot snapshot.
-        let _ = fs::remove_dir_all(avd_dir.join("snapshots").join("default_boot"));
+    } else if needs_snapshot_reset {
         cmd.arg("-no-snapshot-load");
     }
     if opts.headless {
         cmd.args(["-no-window", "-no-audio"]);
     }
     Ok((cmd, console_port))
+}
+
+/// Validate and convert an ADB/console port into a valid Google Android Emulator even console port
+/// (`5554..=5682`). Odd ADB ports (`5555`, `5557`, ...) map to `port - 1`.
+pub fn normalize_emulator_console_port(adb_or_console_port: u16) -> Result<u16, String> {
+    let console = if adb_or_console_port % 2 == 1 {
+        adb_or_console_port.saturating_sub(1)
+    } else {
+        adb_or_console_port
+    };
+    if !(5554..=5682).contains(&console) || console % 2 != 0 {
+        return Err(format!(
+            "Invalid emulator port {adb_or_console_port} (expected 5554–5683)"
+        ));
+    }
+    Ok(console)
 }
 
 /// Detect a corrupted or incomplete Quick-Boot `default_boot` snapshot that would hang on a black
@@ -514,29 +519,27 @@ fn ensure_junction(link: &Path, target: &Path) -> Result<(), String> {
             return Ok(());
         }
         let _ = fs::remove_dir(link);
-        if fs::symlink_metadata(link).is_ok() {
-            let _ = Command::new("cmd.exe")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["/C", "rmdir", &link.to_string_lossy()])
-                .status();
-        }
     }
-    let status = Command::new("cmd.exe")
+    // Use PowerShell `New-Item -ItemType Junction` with paths passed strictly via environment
+    // variables so shell/cmd metacharacters (`&`, `|`, `%`, `^`, quotes) can never inject commands.
+    let ps = "$ErrorActionPreference = 'Stop'; \
+              if (Test-Path -LiteralPath $env:VALKYR_LINK) { \
+                [System.IO.Directory]::Delete($env:VALKYR_LINK, $false) \
+              }; \
+              New-Item -ItemType Junction -Path $env:VALKYR_LINK -Target $env:VALKYR_TARGET | Out-Null";
+    let out = Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "/C",
-            "mklink",
-            "/J",
-            &link.to_string_lossy(),
-            &target.to_string_lossy(),
-        ])
-        .status()
-        .map_err(|e| format!("mklink /J failed: {e}"))?;
-    if !status.success() {
+        .args(["-NoProfile", "-Command", ps])
+        .env("VALKYR_LINK", link)
+        .env("VALKYR_TARGET", target)
+        .output()
+        .map_err(|e| format!("Junction creation failed: {e}"))?;
+    if !out.status.success() {
         return Err(format!(
-            "Failed to create junction {} -> {} ({status})",
+            "Failed to create junction {} -> {}: {}",
             link.display(),
-            target.display()
+            target.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
     Ok(())
@@ -599,7 +602,7 @@ pub fn build_android_launch_command(
                 "-drive",
                 &format!(
                     "file={},if=virtio,format=raw,aio=threads",
-                    system_img.display()
+                    system_img.to_string_lossy().replace(',', ",,")
                 ),
                 "-netdev",
                 &format!("user,id=net0,hostfwd=tcp:127.0.0.1:{adb_port}-:5555"),

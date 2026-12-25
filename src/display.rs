@@ -31,8 +31,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -43,16 +44,16 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW, MSG, MoveWindow, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETFONT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW, SetWindowLongPtrW, SetWindowTextW,
+    ShowWindow, TranslateMessage, UnregisterClassW, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETFONT, WM_SIZE, WNDCLASSW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows_core::{Interface, PCWSTR};
 
@@ -124,9 +125,10 @@ fn save_bmp_screenshot(fb: &SharedFramebuffer) -> Result<String, String> {
     hdr[28..30].copy_from_slice(&32u16.to_le_bytes());
     hdr[34..38].copy_from_slice(&pixel_bytes.to_le_bytes());
 
+    let pixels = fb.pixels_copy();
     let mut f = File::create(&path).map_err(|e| format!("create bmp failed: {e}"))?;
     f.write_all(&hdr).map_err(|e| format!("write hdr: {e}"))?;
-    f.write_all(fb.pixels())
+    f.write_all(&pixels)
         .map_err(|e| format!("write pixels: {e}"))?;
     Ok(path.display().to_string())
 }
@@ -189,12 +191,16 @@ unsafe extern "system" fn viewport_wnd_proc(
                         .clamp(0.0, (state.fb.height - 1) as f32) as u16;
                     match msg {
                         WM_LBUTTONDOWN => {
-                            let _ = unsafe { SetFocus(Some(hwnd)) };
+                            unsafe {
+                                let _ = SetFocus(Some(hwnd));
+                                SetCapture(hwnd);
+                            }
                             let changed = !state.mouse_down;
                             state.mouse_down = true;
                             state.input.push_touch(gx, gy, true, changed);
                         }
                         WM_LBUTTONUP => {
+                            let _ = unsafe { ReleaseCapture() };
                             let changed = state.mouse_down;
                             state.mouse_down = false;
                             state.input.push_touch(gx, gy, false, changed);
@@ -207,6 +213,16 @@ unsafe extern "system" fn viewport_wnd_proc(
                             }
                         }
                     }
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                if state.mouse_down {
+                    state.mouse_down = false;
+                    let packed = state.input.packed_cursor();
+                    let gx = (packed & 0xFFFF) as u16;
+                    let gy = ((packed >> 16) & 0xFFFF) as u16;
+                    state.input.push_touch(gx, gy, false, true);
                 }
                 return LRESULT(0);
             }
@@ -448,6 +464,46 @@ pub fn run_window(
         .map_err(|e| format!("GetModuleHandleW failed: {e}"))?
         .into();
 
+    // RAII cleanup for GDI brushes/font and registered window classes on every exit path.
+    struct GdiClassCleanup {
+        hinstance: HINSTANCE,
+        main_class: Vec<u16>,
+        vp_class: Vec<u16>,
+        dark_brush: HBRUSH,
+        bar_brush: HBRUSH,
+        ui_font: HFONT,
+        hwnd: HWND,
+        viewport_hwnd: HWND,
+        telemetry: Arc<VmTelemetry>,
+        vm_ctrl: VmControl,
+    }
+    impl Drop for GdiClassCleanup {
+        fn drop(&mut self) {
+            self.telemetry.stop_requested.store(true, Ordering::Release);
+            self.vm_ctrl.cancel_all();
+            unsafe {
+                if !self.viewport_hwnd.0.is_null() {
+                    SetWindowLongPtrW(self.viewport_hwnd, GWLP_USERDATA, 0);
+                }
+                if !self.hwnd.0.is_null() {
+                    SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                let _ = UnregisterClassW(PCWSTR(self.vp_class.as_ptr()), Some(self.hinstance));
+                let _ = UnregisterClassW(PCWSTR(self.main_class.as_ptr()), Some(self.hinstance));
+                if !self.ui_font.0.is_null() {
+                    let _ = DeleteObject(self.ui_font.into());
+                }
+                if !self.dark_brush.0.is_null() {
+                    let _ = DeleteObject(self.dark_brush.into());
+                }
+                if !self.bar_brush.0.is_null() {
+                    let _ = DeleteObject(self.bar_brush.into());
+                }
+            }
+        }
+    }
+
     let dark_brush = unsafe { CreateSolidBrush(COLORREF(0x00120F0D)) };
     let bar_brush = unsafe { CreateSolidBrush(COLORREF(0x001D1816)) };
 
@@ -478,6 +534,43 @@ pub fn run_window(
         RegisterClassW(&wc_vp);
     }
 
+    let notice = Arc::new(Mutex::new(
+        if images::find_installed_image(34).is_some() {
+            "A14 ready".to_string()
+        } else {
+            "Ready".to_string()
+        },
+    ));
+
+    // Declare `state` BEFORE `cleanup` so `cleanup` drops FIRST (clearing GWLP_USERDATA &
+    // destroying windows) before `state` is freed — preventing any UAF on early `?` returns!
+    let mut state = Box::new(WindowState {
+        fb: fb.clone(),
+        input,
+        viewport_hwnd: HWND::default(),
+        status_hwnd: HWND::default(),
+        vsync_btn: HWND::default(),
+        bar_brush,
+        vsync: true,
+        portrait: false,
+        mouse_down: false,
+        closed: false,
+        notice: notice.clone(),
+    });
+
+    let mut cleanup = GdiClassCleanup {
+        hinstance,
+        main_class: main_class.clone(),
+        vp_class: vp_class.clone(),
+        dark_brush,
+        bar_brush,
+        ui_font: HFONT::default(),
+        hwnd: HWND::default(),
+        viewport_hwnd: HWND::default(),
+        telemetry: telemetry.clone(),
+        vm_ctrl: vm_ctrl.clone(),
+    };
+
     let mut rect = RECT {
         left: 0,
         top: 0,
@@ -505,6 +598,7 @@ pub fn run_window(
         )
     }
     .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+    cleanup.hwnd = hwnd;
 
     // Enable native Windows 11 dark title bar.
     let dark_mode: u32 = 1;
@@ -536,6 +630,7 @@ pub fn run_window(
             PCWSTR(font_face.as_ptr()),
         )
     };
+    cleanup.ui_font = ui_font;
 
     // Build top native Android + emulator control strip.
     let mut x = 8;
@@ -579,6 +674,7 @@ pub fn run_window(
         )
     }
     .map_err(|e| format!("CreateWindowExW(viewport) failed: {e}"))?;
+    cleanup.viewport_hwnd = viewport_hwnd;
 
     // Bottom status/telemetry strip.
     let static_cls = to_wide("STATIC");
@@ -611,27 +707,10 @@ pub fn run_window(
         );
     }
 
-    let notice = Arc::new(Mutex::new(
-        if images::find_installed_image(34).is_some() {
-            "A14 ready".to_string()
-        } else {
-            "Ready".to_string()
-        },
-    ));
+    state.viewport_hwnd = viewport_hwnd;
+    state.status_hwnd = status_hwnd;
+    state.vsync_btn = vsync_btn;
 
-    let mut state = Box::new(WindowState {
-        fb: fb.clone(),
-        input,
-        viewport_hwnd,
-        status_hwnd,
-        vsync_btn,
-        bar_brush,
-        vsync: true,
-        portrait: false,
-        mouse_down: false,
-        closed: false,
-        notice: notice.clone(),
-    });
     let state_ptr = (&mut *state as *mut WindowState) as isize;
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr);
@@ -642,11 +721,10 @@ pub fn run_window(
     }
 
     // Create D3D11 hardware device + DXGI Flip-Model swapchain bound to viewport child HWND.
-    let (device, context, swapchain, upload_tex, allow_tearing) =
+    let (mut _keep_device, mut context, mut swapchain, mut upload_tex, mut allow_tearing) =
         create_d3d11_flip_chain(viewport_hwnd, fb.width, fb.height)?;
-    let backbuffer: ID3D11Texture2D = unsafe { swapchain.GetBuffer(0) }
+    let mut backbuffer: ID3D11Texture2D = unsafe { swapchain.GetBuffer(0) }
         .map_err(|e| format!("GetBuffer(0) failed: {e}"))?;
-    let _keep_device = device;
 
     let gpu_short = match gpu_caps.vulkan_version {
         Some((maj, min, _)) => format!("{} · Vk {maj}.{min}", gpu_caps.adapter_name),
@@ -662,6 +740,7 @@ pub fn run_window(
     let mut last_presented = u64::MAX;
     let mut last_hud = Instant::now();
     let mut fps_frames = 0u64;
+    let mut staging: Vec<u8> = Vec::with_capacity(fb.pixel_bytes());
 
     while !state.closed && !telemetry.stop_requested.load(Ordering::Acquire) {
         unsafe {
@@ -680,22 +759,46 @@ pub fn run_window(
 
         let cur_frame = telemetry.frames.load(Ordering::Acquire);
         if cur_frame != last_presented {
-            unsafe {
+            fb.copy_pixels_into(&mut staging);
+            let hr = unsafe {
                 context.UpdateSubresource(
                     &upload_tex,
                     0,
                     None,
-                    fb.as_ptr().cast(),
+                    staging.as_ptr().cast(),
                     fb.width * 4,
                     0,
                 );
                 context.CopyResource(&backbuffer, &upload_tex);
                 if state.vsync {
-                    let _ = swapchain.Present(1, DXGI_PRESENT(0));
+                    swapchain.Present(1, DXGI_PRESENT(0))
                 } else if allow_tearing {
-                    let _ = swapchain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+                    swapchain.Present(0, DXGI_PRESENT_ALLOW_TEARING)
                 } else {
-                    let _ = swapchain.Present(0, DXGI_PRESENT(0));
+                    swapchain.Present(0, DXGI_PRESENT(0))
+                }
+            };
+            if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
+                set_notice(&notice, "GPU reset — recreating D3D11 swapchain...");
+                match create_d3d11_flip_chain(viewport_hwnd, fb.width, fb.height)
+                    .and_then(|(d, c, s, t, tear)| {
+                        let bb: ID3D11Texture2D = unsafe { s.GetBuffer(0) }
+                            .map_err(|e| format!("GetBuffer(0) failed: {e}"))?;
+                        Ok((d, c, s, t, tear, bb))
+                    }) {
+                    Ok((d, c, s, t, tear, bb)) => {
+                        _keep_device = d;
+                        context = c;
+                        swapchain = s;
+                        upload_tex = t;
+                        allow_tearing = tear;
+                        backbuffer = bb;
+                        set_notice(&notice, "D3D11 swapchain recovered");
+                    }
+                    Err(e) => {
+                        set_notice(&notice, format!("D3D11 lost: {e}"));
+                        break;
+                    }
                 }
             }
             last_presented = cur_frame;
@@ -727,16 +830,7 @@ pub fn run_window(
         }
     }
 
-    telemetry.stop_requested.store(true, Ordering::Release);
-    vm_ctrl.cancel_all();
-
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        SetWindowLongPtrW(viewport_hwnd, GWLP_USERDATA, 0);
-        let _ = DeleteObject(ui_font.into());
-        let _ = DeleteObject(dark_brush.into());
-        let _ = DeleteObject(bar_brush.into());
-    }
+    drop(cleanup);
     Ok(())
 }
 

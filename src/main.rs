@@ -126,6 +126,23 @@ fn run_probe() -> Result<(), String> {
     Ok(())
 }
 
+static CLI_CTRL_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static CLI_CTRL_HIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "system" fn cli_ctrl_handler(_ctrl_type: u32) -> windows_core::BOOL {
+    CLI_CTRL_HIT.store(true, Ordering::Release);
+    let port = CLI_CTRL_PORT.load(Ordering::Acquire);
+    if port != 0
+        && let Some(adb_exe) = adb::find_adb()
+    {
+        let serial = format!("emulator-{port}");
+        let _ = std::process::Command::new(&adb_exe)
+            .args(["-s", &serial, "emu", "kill"])
+            .output();
+    }
+    windows_core::BOOL(1)
+}
+
 fn main() {
     // Unify Valkyr Launcher and all child Android Emulator windows under one Windows taskbar icon.
     taskbar::init_process_aumid();
@@ -138,18 +155,42 @@ fn main() {
         );
     }
     // Release builds use `windows_subsystem = "windows"` so double-clicking `valkyr.exe`
-    // opens the Studio GUI with zero black console window. When invoked from a terminal
-    // with CLI flags, re-attach to the parent console so stdout/stderr print normally.
-    if std::env::args_os().len() > 1 {
-        unsafe extern "system" {
-            fn AttachConsole(dw_process_id: u32) -> i32;
-        }
+    // opens the GUI with zero black console window. Only attach to a parent console for real
+    // CLI invocations when stdout isn't already redirected to a file/pipe.
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let is_gui_launch = cli_args.is_empty()
+        || (cli_args.len() == 1 && cli_args[0] == "--launcher");
+    let mut has_console = cfg!(debug_assertions);
+    if !is_gui_launch {
+        use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+        use windows::Win32::System::Console::{AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
         unsafe {
-            let _ = AttachConsole(u32::MAX);
+            let need_attach = GetStdHandle(STD_OUTPUT_HANDLE)
+                .map(|h| GetFileType(h) == FILE_TYPE_UNKNOWN)
+                .unwrap_or(true);
+            if need_attach {
+                has_console = AttachConsole(u32::MAX).is_ok();
+            } else {
+                has_console = true;
+            }
         }
     }
     if let Err(e) = real_main() {
-        eprintln!("valkyr error: {e}");
+        if has_console {
+            eprintln!("valkyr error: {e}");
+        } else {
+            use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+            let title: Vec<u16> = "Valkyr Error\0".encode_utf16().collect();
+            let body: Vec<u16> = format!("{e}\0").encode_utf16().collect();
+            unsafe {
+                MessageBoxW(
+                    None,
+                    windows_core::PCWSTR(body.as_ptr()),
+                    windows_core::PCWSTR(title.as_ptr()),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
         std::process::exit(1);
     }
 }
@@ -185,6 +226,7 @@ fn real_main() -> Result<(), String> {
     let mut height_set = false;
     let mut ram_set = false;
     let mut vcpus_set = false;
+    let mut adb_port_set = false;
     let mut download_api: Option<u32> = None;
     let mut boot_api: Option<u32> = None;
     let mut apk: Option<PathBuf> = None;
@@ -320,6 +362,7 @@ fn real_main() -> Result<(), String> {
             "--adb-port" => {
                 let v = args.next().ok_or("--adb-port requires a port number")?;
                 cfg.adb_port = v.parse().map_err(|_| "invalid --adb-port value")?;
+                adb_port_set = true;
             }
             "--apk" => {
                 apk = Some(PathBuf::from(args.next().ok_or("--apk requires a path")?));
@@ -387,8 +430,34 @@ fn real_main() -> Result<(), String> {
         return Ok(());
     }
 
+    // Validate numeric CLI bounds before acting on any flag.
+    if width_set && !(320..=7680).contains(&cfg.width) {
+        return Err(format!("Invalid --width {} (expected 320..=7680)", cfg.width));
+    }
+    if height_set && !(240..=4320).contains(&cfg.height) {
+        return Err(format!("Invalid --height {} (expected 240..=4320)", cfg.height));
+    }
+    if ram_set && !(64..=65536).contains(&cfg.ram_mb) {
+        return Err(format!("Invalid --ram-mb {} (expected 64..=65536)", cfg.ram_mb));
+    }
+    if vcpus_set && !(1..=64).contains(&cfg.vcpus) {
+        return Err(format!("Invalid --vcpus {} (expected 1..=64)", cfg.vcpus));
+    }
+    if let Some(f) = fps_opt
+        && !(30..=240).contains(&f)
+    {
+        return Err(format!("Invalid --fps {f} (expected 30..=240)"));
+    }
+
+    let explicit_serial = if adb_port_set {
+        let cport = android::normalize_emulator_console_port(cfg.adb_port)?;
+        Some(format!("emulator-{cport}"))
+    } else {
+        None
+    };
+
     if do_debloat {
-        let rep = adb::optimize_for_gaming(None)?;
+        let rep = adb::optimize_for_gaming(explicit_serial.as_deref())?;
         println!(
             "Gaming optimization complete: disabled {}/{} bloat packages, animations=0x, stay-awake=ON (RAM available: {:?} MiB -> {:?} MiB)",
             rep.modified_count,
@@ -400,7 +469,7 @@ fn real_main() -> Result<(), String> {
     }
 
     if do_restore_bloat {
-        let rep = adb::restore_default_apps(None)?;
+        let rep = adb::restore_default_apps(explicit_serial.as_deref())?;
         println!(
             "Restored {}/{} default Android packages and 1.0x UI animations.",
             rep.modified_count, rep.total_checked
@@ -412,7 +481,8 @@ fn real_main() -> Result<(), String> {
         let installed = images::find_installed_image(api).ok_or_else(|| {
             format!("Android API {api} is not downloaded yet. Run: valkyr --download-android {api}")
         })?;
-        let running = adb::first_running_emulator();
+        // Only target a running emulator whose guest SDK matches `api` (never patch/install on wrong API!).
+        let running = adb::find_running_emulator_for_api(api);
         let msg =
             magisk::root_image_with_magisk(&installed, api, running.as_deref(), |phase, _, _| {
                 println!("  {phase}");
@@ -425,14 +495,16 @@ fn real_main() -> Result<(), String> {
         let installed = images::find_installed_image(api).ok_or_else(|| {
             format!("Android API {api} is not downloaded yet.")
         })?;
-        let running = adb::first_running_emulator();
+        let running = adb::find_running_emulator_for_api(api);
         let msg = magisk::unroot_image(&installed, api, running.as_deref())?;
         println!("{msg}");
         return Ok(());
     }
 
-    if let Some(apk_path) = apk {
-        let out = adb::install_apk(&apk_path, None)?;
+    if let Some(apk_path) = apk
+        && boot_api.is_none()
+    {
+        let out = adb::install_apk(&apk_path, explicit_serial.as_deref())?;
         println!("{out}");
         return Ok(());
     }
@@ -497,6 +569,8 @@ fn real_main() -> Result<(), String> {
                 width,
                 height
             );
+            let desired_cport = android::normalize_emulator_console_port(cfg.adb_port)?;
+            let instance_slot = ((desired_cport.saturating_sub(5554)) / 2) as u32 + 1;
             let (mut cmd, console_port) = match ext.kind {
                 android::ExternalVmm::GfxstreamEmulator => android::build_gfxstream_avd_command(
                     &ext.path,
@@ -513,7 +587,7 @@ fn real_main() -> Result<(), String> {
                         gaming,
                         cold_boot,
                         adb_port: cfg.adb_port,
-                        instance_slot: 1,
+                        instance_slot,
                         device_profile,
                     },
                 )?,
@@ -527,10 +601,11 @@ fn real_main() -> Result<(), String> {
                         cpus,
                         cfg.adb_port,
                     ),
-                    5554,
+                    desired_cport,
                 ),
             };
 
+            let is_gfxstream = ext.kind == android::ExternalVmm::GfxstreamEmulator;
             let effective_mode = input_mode_opt.unwrap_or(if gaming || keymap_spec.is_some() {
                 keymapper::InputMode::Joystick
             } else {
@@ -538,7 +613,7 @@ fn real_main() -> Result<(), String> {
             });
             let effective_keymap = keymap_spec.unwrap_or_else(|| "fps".to_string());
             // Load keymap BEFORE spawning emulator so invalid `--keymap` never leaks a child process!
-            let loaded_keymap = if !headless {
+            let loaded_keymap = if !headless && is_gfxstream {
                 Some(keymapper::load_or_create_profile(&effective_keymap)?)
             } else {
                 None
@@ -548,34 +623,64 @@ fn real_main() -> Result<(), String> {
                 .map_err(|e| format!("Failed to start 3D GPU VMM: {e}"))?;
             let emu_pid = child.id();
 
+            if is_gfxstream {
+                CLI_CTRL_PORT.store(console_port, Ordering::Release);
+                unsafe {
+                    let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(
+                        Some(cli_ctrl_handler),
+                        true,
+                    );
+                }
+            }
+
             let km_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let km_mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(effective_mode as u8));
             let km_hud = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(hud_on));
+            let km_land = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(width > height));
             let km_reload = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let km_swap = std::sync::Arc::new(std::sync::Mutex::new(None));
 
-            // Apply post-boot tuning, `resetprop` spoofing (if rooted), and pending Magisk APK install.
-            let pending_magisk_apk = magisk::pending_apk_install(&installed.dir);
-            adb::run_after_boot(
-                console_port,
-                km_stop.clone(),
-                format!(
+            if is_gfxstream {
+                let avd_name = if instance_slot <= 1 {
+                    format!("valkyr_api{api}_playstore")
+                } else {
+                    format!("valkyr_api{api}_playstore_i{instance_slot}")
+                };
+                let avd_dir = images::valkyr_data_dir()
+                    .join("avd")
+                    .join(format!("{avd_name}.avd"));
+                let pending_magisk_apk = magisk::pending_apk_install(&installed.dir, &avd_dir);
+                let mut boot_cmd = format!(
                     "settings put global device_name '{}'; \
-                     cmd power set-fixed-performance-mode-enabled true; \
                      settings put system peak_refresh_rate {fps}.0; \
-                     settings put system min_refresh_rate {fps}.0; \
-                     settings put global animator_duration_scale 0; \
-                     if command -v su >/dev/null 2>&1; then \
-                       su -c \"resetprop ro.product.model '{}' && resetprop ro.product.manufacturer '{}' && resetprop ro.product.brand '{}' && resetprop ro.product.device '{}'\"; \
-                     fi",
+                     settings put system min_refresh_rate {fps}.0; ",
                     device_profile.friendly_name(),
+                );
+                if gaming {
+                    boot_cmd.push_str(
+                        "cmd power set-fixed-performance-mode-enabled true; \
+                         settings put global animator_duration_scale 0; ",
+                    );
+                }
+                boot_cmd.push_str(&format!(
+                    "if command -v su >/dev/null 2>&1; then \
+                       su -c \"resetprop ro.product.model '{}' && resetprop ro.product.manufacturer '{}' && resetprop ro.product.brand '{}' && resetprop ro.product.device '{}' && resetprop ro.product.name '{}' && resetprop ro.product.system.model '{}' && resetprop ro.product.vendor.model '{}'\"; \
+                     fi",
                     device_profile.model(),
                     device_profile.manufacturer(),
                     device_profile.brand(),
                     device_profile.device_code(),
-                ),
-                pending_magisk_apk,
-            );
+                    device_profile.product_name(),
+                    device_profile.model(),
+                    device_profile.model(),
+                ));
+                adb::run_after_boot(
+                    console_port,
+                    km_stop.clone(),
+                    boot_cmd,
+                    pending_magisk_apk,
+                );
+            }
 
             let km_handle = if let Some((profile, cfg_path)) = loaded_keymap {
                 println!(
@@ -591,6 +696,8 @@ fn real_main() -> Result<(), String> {
                     cfg_path,
                     console_port,
                     emulator_pid: Some(emu_pid),
+                    native_landscape: width > height,
+                    live_landscape: km_land,
                     mode: km_mode.clone(),
                     hud_enabled: km_hud.clone(),
                     reload_signal: km_reload.clone(),
@@ -601,14 +708,14 @@ fn real_main() -> Result<(), String> {
                 None
             };
 
-            let status = child
-                .wait()
-                .map_err(|e| format!("Failed waiting for 3D GPU VMM: {e}"))?;
+            let wait_res = child.wait();
+            CLI_CTRL_PORT.store(0, Ordering::Release);
             km_stop.store(true, Ordering::Release);
             if let Some(h) = km_handle {
                 let _ = h.join();
             }
-            if !status.success() {
+            let status = wait_res.map_err(|e| format!("Failed waiting for 3D GPU VMM: {e}"))?;
+            if !status.success() && !CLI_CTRL_HIT.load(Ordering::Acquire) {
                 return Err(format!("3D GPU VMM exited with {status}"));
             }
             return Ok(());
@@ -616,6 +723,20 @@ fn real_main() -> Result<(), String> {
         // Boot real Android GKI `kernel-ranchu` + `ramdisk.img` + VirtIO-PCI Modern disks
         // (`system.img` = vbmeta+super, `metadata-rw.img` @ PCI 00:06.0, `userdata-rw.img` = vdc, `vendor.img`)
         // directly on Valkyr's pure-Rust WHPX VMM!
+        if gaming {
+            if !ram_set {
+                cfg.ram_mb = 4096;
+            }
+            if !vcpus_set {
+                cfg.vcpus = 6;
+            }
+            if !width_set {
+                cfg.width = 1600;
+            }
+            if !height_set {
+                cfg.height = 900;
+            }
+        }
         cfg.ram_mb = cfg.ram_mb.max(2048);
         let metadata_rw = installed.ensure_writable_disk(
             installed.encryptionkey_img.as_deref(),
@@ -819,7 +940,7 @@ mod tests {
         assert!(gpu.backend.set_scanout(0, 1));
         assert!(gpu.backend.flush_resource(1));
         assert_eq!(tel.frames.load(Ordering::Relaxed), 1);
-        assert_eq!(&fb.pixels()[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+        assert_eq!(&fb.pixels_copy()[0..4], &[0x11, 0x22, 0x33, 0xFF]);
 
         // Exercise 3D context lifecycle & submit.
         assert!(gpu.backend.ctx_create(7, 0, "gfxstream-vk".into()));
@@ -1016,6 +1137,91 @@ mod tests {
     }
 
     #[test]
+    fn v050_keymapper_port_checksum_semver_and_vmm_regressions() {
+        // 1. Visual-to-evdev mapping: native landscape AVD in landscape is unrotated;
+        //    native portrait AVD rotated to landscape applies the 90° transform.
+        let (x_same, y_same) = keymapper::map_visual_to_evdev(0.25, 0.75, true, true);
+        let (x_p_same, y_p_same) = keymapper::map_visual_to_evdev(0.25, 0.75, false, false);
+        assert_eq!((x_same, y_same), (x_p_same, y_p_same));
+        let (x_rot, y_rot) = keymapper::map_visual_to_evdev(0.25, 0.75, false, true);
+        assert_ne!((x_rot, y_rot), (x_same, y_same));
+        assert!((0..=32767).contains(&x_rot) && (0..=32767).contains(&y_rot));
+
+        // 2. Emulator console port normalization (even ports 5554..=5680, rejects odd/out-of-range).
+        assert_eq!(android::normalize_emulator_console_port(5554).unwrap(), 5554);
+        assert_eq!(android::normalize_emulator_console_port(5555).unwrap(), 5554);
+        assert_eq!(android::normalize_emulator_console_port(5556).unwrap(), 5556);
+        assert!(android::normalize_emulator_console_port(80).is_err());
+        assert!(android::normalize_emulator_console_port(6000).is_err());
+
+        // 3. Hardware CNG SHA-1 & SHA-256 checksum verification.
+        let tmp = std::env::temp_dir().join(format!("valkyr_cng_test_{}.bin", std::process::id()));
+        std::fs::write(&tmp, b"hello valkyr").unwrap();
+        let sha1 = images::compute_file_hash_hex(&tmp, "SHA1").unwrap();
+        let sha256 = images::compute_file_hash_hex(&tmp, "SHA256").unwrap();
+        assert_eq!(sha1.len(), 40);
+        assert_eq!(sha256.len(), 64);
+        assert!(images::verify_file_checksum(&tmp, &sha1).is_ok());
+        assert!(images::verify_file_checksum(&tmp, &sha256).is_ok());
+        assert!(images::verify_file_checksum(&tmp, "0000000000000000000000000000000000000000").is_err());
+        let _ = std::fs::remove_file(&tmp);
+
+        // 4. Case-insensitive Content-Range parsing.
+        assert_eq!(
+            images::parse_content_range("BYTES 100-199/200"),
+            Some((100, Some(200)))
+        );
+
+        // 5. Strict SemVer 2.0.0 parsing & ordering (prerelease < stable, build metadata ignored).
+        let v_pre = updater::parse_semver("v0.5.0-rc.1+build.42").unwrap();
+        let v_rel = updater::parse_semver("0.5.0").unwrap();
+        assert!(v_rel > v_pre);
+        assert!(updater::parse_semver("0.5.0\" & calc").is_none());
+
+        // 6. 128-bit ACPI PM & PIT timers never saturate past 5 hours uptime.
+        let five_hours_ns: u128 = 5 * 3600 * 1_000_000_000;
+        let six_hours_ns: u128 = 6 * 3600 * 1_000_000_000;
+        assert_ne!(
+            PcPlatform::acpi_pm_ticks_from_nanos(five_hours_ns),
+            PcPlatform::acpi_pm_ticks_from_nanos(six_hours_ns)
+        );
+        assert!(
+            PcPlatform::pit_ticks_from_nanos(six_hours_ns)
+                > PcPlatform::pit_ticks_from_nanos(five_hours_ns)
+        );
+
+        // 7. 16550A loopback MSR mirrors MCR control bits.
+        let mut ser = serial::Serial16550::new(false);
+        ser.write(serial::COM1_BASE + 4, 0x10 | 0x03); // Loopback + DTR + RTS
+        assert_eq!(ser.read(serial::COM1_BASE + 6), 0x30); // CTS | DSR
+
+        // 8. IOAPIC masked programmed pin does not fall through to legacy PIC;
+        //    unprogrammed GSI 2 maps to PIC IRQ 0 (vector_offset + 0), not cascade IRQ 2.
+        let mut irq = IrqController::new();
+        irq.write_pic_port(0x20, 0x11); // ICW1
+        irq.write_pic_port(0x21, 0x20); // ICW2: offset 0x20
+        irq.write_pic_port(0x21, 0x04); // ICW3
+        irq.write_pic_port(0x21, 0x01); // ICW4
+        irq.write_pic_port(0x21, 0xFE); // unmask only IRQ 0
+        assert_eq!(irq.resolve_gsi(2).map(|d| d.vector), Some(0x20));
+        // Now explicitly program and mask GSI 2 in IOAPIC -> must stay masked!
+        irq.ioapic.write(0x00, 0x10 + 2 * 2);
+        irq.ioapic.write(0x10, (1 << 16) | 0x32);
+        assert!(irq.resolve_gsi(2).is_none());
+
+        // 9. VirtIO queue enforces power-of-2 size and bounds-checked collect_readable.
+        let mem = GuestMemory::new(64 * 1024).unwrap();
+        let bad_chain = [virtio::queue::Descriptor {
+            addr: 0xFFFF_FFFF,
+            len: 64,
+            flags: 0,
+            next: 0,
+        }];
+        assert!(virtio::queue::collect_readable(&bad_chain, &mem).is_empty());
+        assert!(SharedFramebuffer::new(0, 100).is_err());
+    }
+
+    #[test]
     fn whpx_hardware_executes_64bit_guest_with_winhvemulation_and_xapic() {
         if !whpx::is_whpx_present().unwrap_or(false) {
             return;
@@ -1049,7 +1255,8 @@ mod tests {
         assert!(summary.pio_exits > 60);
 
         let px_off = ((90 * 320 + 160) * 4) as usize;
-        let px = &fb.pixels()[px_off..px_off + 4];
+        let pixels = fb.pixels_copy();
+        let px = &pixels[px_off..px_off + 4];
         assert_eq!(px, &[0x00, 0xC4, 0xF5, 0xFF], "crosshair pixel mismatch");
     }
 }

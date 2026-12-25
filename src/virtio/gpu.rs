@@ -244,9 +244,12 @@ impl VirtioGpu {
                 resp
             }
             CMD_RESOURCE_CREATE_BLOB => {
+                // struct virtio_gpu_resource_create_blob (VirtIO 1.2):
+                //   24: resource_id (u32), 28: blob_mem (u32), 32: blob_flags (u32),
+                //   36: nr_entries (u32), 40: blob_id (u64), 48: size (u64), 56..: mem entries
                 let res_id = Self::rd_u32(req, 24);
-                let size = Self::rd_u64(req, 40);
-                let nr_entries = Self::rd_u32(req, 48) as usize;
+                let nr_entries = Self::rd_u32(req, 36) as usize;
+                let size = Self::rd_u64(req, 48);
                 let mut segs = Vec::new();
                 for i in 0..nr_entries.min(4096) {
                     let off = 56 + i * 16;

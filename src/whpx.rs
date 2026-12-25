@@ -23,7 +23,7 @@ use windows::Win32::System::Hypervisor::{
     WHvPartitionPropertyCodeExtendedVmExits, WHvPartitionPropertyCodeLocalApicEmulationMode,
     WHvPartitionPropertyCodeProcessorCount, WHvRequestInterrupt, WHvRunVirtualProcessor,
     WHvSetPartitionProperty, WHvSetVirtualProcessorRegisters, WHvSetupPartition, WHvTranslateGva,
-    WHvX64LocalApicEmulationModeXApic,
+    WHvUnmapGpaRange, WHvX64LocalApicEmulationModeXApic,
 };
 
 /// Check whether Windows Hypervisor Platform (WHPX) is active on this machine.
@@ -140,7 +140,11 @@ impl Partition {
     }
 
     /// Map a host memory buffer into guest physical address space (`RWX` or `RW`).
-    pub fn map_gpa(
+    ///
+    /// # Safety
+    /// The caller must ensure `host_ptr` remains valid and allocated for at least `size` bytes
+    /// until the GPA range is unmapped via [`Self::unmap_gpa`] or the partition is deleted.
+    pub unsafe fn map_gpa(
         &self,
         host_ptr: *const u8,
         gpa: u64,
@@ -161,6 +165,15 @@ impl Partition {
             )
             .map_err(|e| format!("WHvMapGpaRange({gpa:#x}, {size:#x}) failed: {e}"))
         }
+    }
+
+    /// Unmap a previously mapped GPA range from the partition.
+    pub fn unmap_gpa(&self, gpa: u64, size: usize) -> Result<(), String> {
+        if size == 0 {
+            return Ok(());
+        }
+        unsafe { WHvUnmapGpaRange(self.handle, gpa, size as u64) }
+            .map_err(|e| format!("WHvUnmapGpaRange({gpa:#x}, {size:#x}) failed: {e}"))
     }
 
     /// Inject an interrupt with explicit delivery mode, destination mode, and trigger mode.
@@ -206,7 +219,8 @@ impl Partition {
 
     pub fn create_vcpu(&self, index: u32) -> Result<Vcpu<'_>, String> {
         self.create_vcpu_raw(index)?;
-        Ok(self.adopt_vcpu(index))
+        // SAFETY: `create_vcpu_raw(index)` just created this vCPU exclusively for us.
+        Ok(unsafe { self.adopt_vcpu(index) })
     }
 
     pub fn create_vcpu_raw(&self, index: u32) -> Result<(), String> {
@@ -217,7 +231,12 @@ impl Partition {
             .map_err(|e| format!("WHvCreateVirtualProcessor({index}) failed: {e}"))
     }
 
-    pub fn adopt_vcpu(&self, index: u32) -> Vcpu<'_> {
+    /// Adopt ownership of a previously created raw vCPU index so it is deleted on drop.
+    ///
+    /// # Safety
+    /// The caller must ensure `index` was created via [`Self::create_vcpu_raw`] and is adopted
+    /// at most once so it is not double-deleted or run concurrently by two threads.
+    pub unsafe fn adopt_vcpu(&self, index: u32) -> Vcpu<'_> {
         Vcpu {
             partition: self,
             index,
@@ -230,7 +249,13 @@ impl Partition {
         names: &[WHV_REGISTER_NAME],
         values: &[WHV_REGISTER_VALUE],
     ) -> Result<(), String> {
-        debug_assert_eq!(names.len(), values.len());
+        if names.len() != values.len() {
+            return Err(format!(
+                "WHvSetVirtualProcessorRegisters({index}) length mismatch: {} names vs {} values",
+                names.len(),
+                values.len()
+            ));
+        }
         let aligned: Vec<AlignedRegValue> = values.iter().copied().map(AlignedRegValue).collect();
         unsafe {
             WHvSetVirtualProcessorRegisters(

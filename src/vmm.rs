@@ -43,11 +43,12 @@ use windows::Win32::System::Hypervisor::{
 use windows_core::HRESULT;
 
 // VirtIO-MMIO slot GSIs wired through IOAPIC (`0xFEC0_0000`) -> WHPX XApic.
+// Note: GSI 9 is reserved for ACPI FADT `SCI_INT = 9`, so blk1 uses GSI 18.
 pub const VIRTIO_BLK0_GSI: u8 = 5;
 pub const VIRTIO_GPU_GSI: u8 = 6;
 pub const VIRTIO_INPUT_GSI: u8 = 7;
 pub const VIRTIO_CONSOLE_GSI: u8 = 8;
-pub const VIRTIO_BLK1_GSI: u8 = 9;
+pub const VIRTIO_BLK1_GSI: u8 = 18;
 const VIRTIO_SLOTS: u64 = 5;
 
 pub struct VmConfig {
@@ -159,7 +160,13 @@ pub struct SharedFramebuffer {
 
 impl SharedFramebuffer {
     pub fn new(width: u32, height: u32) -> Result<Arc<Self>, String> {
-        let bytes = (width as usize) * (height as usize) * 4;
+        if width == 0 || height == 0 {
+            return Err(format!("Invalid framebuffer dimensions: {width}x{height}"));
+        }
+        let bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| format!("Framebuffer size overflow for {width}x{height}"))?;
         let mem = GuestMemory::new(bytes)?;
         Ok(Arc::new(Self { mem, width, height }))
     }
@@ -175,19 +182,32 @@ impl SharedFramebuffer {
     }
 
     #[inline]
-    pub fn pixels(&self) -> &[u8] {
-        &self.mem.as_slice()[..(self.width as usize) * (self.height as usize) * 4]
+    pub fn pixel_bytes(&self) -> usize {
+        (self.width as usize) * (self.height as usize) * 4
     }
 
-    /// Mutable access for VirtIO-GPU `RESOURCE_FLUSH` blits (synchronized via `telemetry.frames`).
-    #[allow(clippy::mut_from_ref)]
-    #[inline]
-    pub fn pixels_mut_raw(&self) -> &mut [u8] {
-        let len = (self.width as usize) * (self.height as usize) * 4;
-        // SAFETY: VirtualAlloc backing is pinned for the lifetime of `SharedFramebuffer`;
-        // VirtIO-GPU flushes are serialized under the VMM device mutex and published
-        // with an atomic Release store on `telemetry.frames`.
-        unsafe { std::slice::from_raw_parts_mut(self.mem.as_mut_ptr(), len) }
+    /// Copy the current framebuffer into `dst` via raw pointer read (no `&[u8]` aliasing UB).
+    pub fn copy_pixels_into(&self, dst: &mut Vec<u8>) {
+        let len = self.pixel_bytes();
+        dst.resize(len, 0);
+        let _ = self.mem.read_bytes(0, dst);
+    }
+
+    /// Return a freshly copied snapshot of the framebuffer pixels.
+    pub fn pixels_copy(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.pixel_bytes());
+        self.copy_pixels_into(&mut out);
+        out
+    }
+
+    /// Read raw bytes at `offset` within the framebuffer backing memory.
+    pub fn read_raw_at(&self, offset: u64, out: &mut [u8]) -> bool {
+        self.mem.read_bytes(offset, out).is_ok()
+    }
+
+    /// Write raw RGBA/BGRA bytes at `offset` via raw pointer copy (no `&mut [u8]` aliasing UB).
+    pub fn write_rgba_slice(&self, offset: usize, src: &[u8]) {
+        let _ = self.mem.write_bytes_shared(offset as u64, src);
     }
 }
 
@@ -222,6 +242,8 @@ pub struct VmRunSummary {
 
 struct VmDevices {
     ram: GuestMemory,
+    low_map: usize,
+    fb: Arc<SharedFramebuffer>,
     serial: Serial16550,
     pc: PcPlatform,
     irq: IrqController,
@@ -245,13 +267,21 @@ struct EmuCtx<'a> {
 
 pub struct WhpxVm {
     partition: Arc<Partition>,
-    #[allow(dead_code)]
     fb: Arc<SharedFramebuffer>,
+    low_map: usize,
     devices: Arc<Mutex<VmDevices>>,
     entry_rip: u64,
     boot_rsi: u64,
     is_linux_kernel: bool,
     timeout_secs: u64,
+}
+
+impl Drop for WhpxVm {
+    fn drop(&mut self) {
+        // Explicitly unmap GPA ranges before `GuestMemory` / `SharedFramebuffer` VirtualFree runs.
+        let _ = self.partition.unmap_gpa(0, self.low_map);
+        let _ = self.partition.unmap_gpa(FRAMEBUFFER_GPA, self.fb.len());
+    }
 }
 
 impl WhpxVm {
@@ -261,7 +291,14 @@ impl WhpxVm {
         shared_input: Arc<SharedInput>,
         telemetry: Arc<VmTelemetry>,
     ) -> Result<Self, String> {
-        let ram_bytes = cfg.ram_mb.max(16) * 1024 * 1024;
+        // Clamp pure-Rust guest RAM to the 3 GiB low-RAM window below the PCI MMIO hole (`0xC000_0000`)
+        // so host memory above 3 GiB is never allocated and left unmapped.
+        let ram_bytes = cfg
+            .ram_mb
+            .max(16)
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| format!("RAM size overflow ({} MiB)", cfg.ram_mb))?
+            .min(0xC000_0000);
         let mut ram = GuestMemory::new(ram_bytes)?;
 
         // For built-in bare-metal demo, 1 vCPU is optimal; for Linux/Android GKI, use full SMP.
@@ -274,8 +311,11 @@ impl WhpxVm {
 
         let partition = Arc::new(Partition::new(vcpu_count)?);
         let low_map = ram.len().min(0xC000_0000);
-        partition.map_gpa(ram.as_ptr(), 0, low_map, true)?;
-        partition.map_gpa(fb.as_ptr(), FRAMEBUFFER_GPA, fb.len(), false)?;
+        // SAFETY: `ram` and `fb` are kept alive inside `WhpxVm` and explicitly unmapped in `Drop`.
+        unsafe {
+            partition.map_gpa(ram.as_ptr(), 0, low_map, true)?;
+            partition.map_gpa(fb.as_ptr(), FRAMEBUFFER_GPA, fb.len(), false)?;
+        }
 
         let (entry_rip, boot_rsi) = if let Some(ref kpath) = cfg.kernel_path {
             let bz = std::fs::read(kpath)
@@ -326,7 +366,7 @@ impl WhpxVm {
             11,
             0x09_80_00, // Input controller
             2,
-            VirtioInput::new(shared_input.clone()),
+            VirtioInput::new_pci(shared_input.clone()),
             true,
         )));
         pci.add_device(Box::new(VirtioPciDevice::new(
@@ -391,6 +431,8 @@ impl WhpxVm {
 
         let devices = Arc::new(Mutex::new(VmDevices {
             ram,
+            low_map,
+            fb: fb.clone(),
             serial: Serial16550::new(cfg.echo_serial),
             pc: PcPlatform::new(),
             irq: IrqController::new(),
@@ -412,6 +454,7 @@ impl WhpxVm {
         Ok(Self {
             partition,
             fb,
+            low_map,
             devices,
             entry_rip,
             boot_rsi,
@@ -450,9 +493,50 @@ impl WhpxVm {
             None
         };
 
+        // RAII guard ensures all background vCPU, timer, and watchdog threads are stopped and joined
+        // even if vCPU creation or execution exits early with `?`, before `WhpxVm::drop` unmaps GPAs.
+        struct RunCleanupGuard {
+            timer_stop: Arc<AtomicBool>,
+            watchdog_stop: Arc<AtomicBool>,
+            telemetry: Arc<VmTelemetry>,
+            ctrl: VmControl,
+            ap_handles: Vec<std::thread::JoinHandle<Result<String, String>>>,
+            timer_thread: Option<std::thread::JoinHandle<()>>,
+            watchdog: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for RunCleanupGuard {
+            fn drop(&mut self) {
+                self.timer_stop.store(true, Ordering::Release);
+                self.watchdog_stop.store(true, Ordering::Release);
+                self.telemetry.stop_requested.store(true, Ordering::Release);
+                self.ctrl.cancel_all();
+                for h in self.ap_handles.drain(..) {
+                    let _ = h.join();
+                }
+                if let Some(t) = self.timer_thread.take() {
+                    let _ = t.join();
+                }
+                if let Some(w) = self.watchdog.take() {
+                    let _ = w.join();
+                }
+                self.telemetry.running.store(false, Ordering::Release);
+            }
+        }
+
         // Optional watchdog thread to enforce `--timeout-secs` cleanly via `WHvCancelRunVirtualProcessor`.
         let watchdog_stop = Arc::new(AtomicBool::new(false));
-        let watchdog = timeout.map(|dur| {
+        let timer_stop = Arc::new(AtomicBool::new(false));
+        let mut cleanup = RunCleanupGuard {
+            timer_stop: timer_stop.clone(),
+            watchdog_stop: watchdog_stop.clone(),
+            telemetry: telemetry.clone(),
+            ctrl: self.control(),
+            ap_handles: Vec::new(),
+            timer_thread: None,
+            watchdog: None,
+        };
+
+        cleanup.watchdog = timeout.map(|dur| {
             let ctrl = self.control();
             let tel = telemetry.clone();
             let stop_flag = watchdog_stop.clone();
@@ -471,8 +555,7 @@ impl WhpxVm {
 
         // For real Linux/Android kernels, spawn a 250 Hz PIT IRQ0 (GSI 2) + input/serial pump thread
         // so Linux calibrates APIC/jiffies timers cleanly and wakes from HLT on host input.
-        let timer_stop = Arc::new(AtomicBool::new(false));
-        let timer_thread = if self.is_linux_kernel {
+        cleanup.timer_thread = if self.is_linux_kernel {
             let part = self.partition.clone();
             let devs = self.devices.clone();
             let tel = telemetry.clone();
@@ -490,7 +573,9 @@ impl WhpxVm {
                                 if d.irq.inject_gsi(&part, 2) {
                                     tel.irqs_injected.fetch_add(1, Ordering::Relaxed);
                                 }
-                                // Pump host serial RX & VirtIO-Input events asynchronously.
+                                // Pump host serial RX & VirtIO-PCI devices (vsock ADB + PCI input).
+                                // On Linux kernels, PCI `virtio-input` owns `SharedInput` exclusively
+                                // so events are not split with the legacy MMIO demo slot.
                                 let rx = d.shared_input.drain_serial_rx();
                                 if !rx.is_empty()
                                     && d.serial.push_input(&rx)
@@ -498,26 +583,14 @@ impl WhpxVm {
                                 {
                                     tel.irqs_injected.fetch_add(1, Ordering::Relaxed);
                                 }
-                                // Always pump VirtIO-PCI bidirectional queues (vsock ADB + input).
-                                let mmio_input_pending = d.input.device.has_pending_events();
-                                let (mmio_irq, pci_gsis) = {
+                                let pci_gsis = {
                                     let VmDevices {
-                                        ref mut input,
                                         ref mut pci,
                                         ref mut ram,
                                         ..
                                     } = *d;
-                                    let m = if mmio_input_pending {
-                                        input.pump_queue(0, ram)
-                                    } else {
-                                        false
-                                    };
-                                    let p = pci.pump_all(ram);
-                                    (m, p)
+                                    pci.pump_all(ram)
                                 };
-                                if mmio_irq && d.irq.inject_gsi(&part, VIRTIO_INPUT_GSI) {
-                                    tel.irqs_injected.fetch_add(1, Ordering::Relaxed);
-                                }
                                 for gsi in pci_gsis {
                                     if d.irq.inject_gsi(&part, gsi) {
                                         tel.irqs_injected.fetch_add(1, Ordering::Relaxed);
@@ -535,7 +608,6 @@ impl WhpxVm {
         // Pre-create all vCPUs before starting concurrent execution (WHPX requires
         // vCPU creation not to race with vCPU execution or INIT/SIPI delivery).
         let emu_lock = Arc::new(Mutex::new(()));
-        let mut ap_handles = Vec::new();
         let bsp_vcpu = self.partition.create_vcpu(0)?;
         configure_vcpu_long_mode(&bsp_vcpu, self.entry_rip, self.boot_rsi)?;
 
@@ -558,11 +630,12 @@ impl WhpxVm {
             let handle = std::thread::Builder::new()
                 .name(format!("valkyr-whpx-vcpu{ap_idx}"))
                 .spawn(move || {
-                    let vcpu = part.adopt_vcpu(ap_idx);
+                    // SAFETY: `ap_idx` was created above and is adopted exclusively by this thread.
+                    let vcpu = unsafe { part.adopt_vcpu(ap_idx) };
                     run_vcpu_loop(&part, &vcpu, &devs, &tel, &lock, true)
                 })
                 .map_err(|e| format!("Failed to spawn AP vCPU {ap_idx}: {e}"))?;
-            ap_handles.push(handle);
+            cleanup.ap_handles.push(handle);
         }
 
         // Run Bootstrap Processor (vCPU 0) on current thread.
@@ -582,22 +655,7 @@ impl WhpxVm {
             exit_reason = "timeout".into();
         }
 
-        timer_stop.store(true, Ordering::Release);
-        watchdog_stop.store(true, Ordering::Release);
-        telemetry.stop_requested.store(true, Ordering::Release);
-        self.control().cancel_all();
-
-        for h in ap_handles {
-            let _ = h.join();
-        }
-        if let Some(t) = timer_thread {
-            let _ = t.join();
-        }
-        if let Some(w) = watchdog {
-            let _ = w.join();
-        }
-
-        telemetry.running.store(false, Ordering::Release);
+        drop(cleanup);
         let d = self.devices.lock().unwrap();
         Ok(VmRunSummary {
             frames: telemetry.frames.load(Ordering::Relaxed),
@@ -759,12 +817,20 @@ fn run_vcpu_loop(
             }
             WHvRunVpExitReasonX64ApicEoi => {
                 // Level-triggered IOAPIC interrupt acknowledged by guest LAPIC EOI.
-                // Re-inject any PCI INTx line that is still asserted (`isr_status != 0`).
+                // Re-inject only asserted lines whose routed vector matches the EOI vector.
+                let eoi_vec = unsafe { exit.Anonymous.ApicEoi.InterruptVector } as u8;
                 if let Ok(d) = devices.lock() {
                     for gsi in d.pci.pending_irqs() {
-                        if d.irq.inject_gsi(partition, gsi) {
+                        if d.irq.gsi_matches_vector(gsi, eoi_vec) && d.irq.inject_gsi(partition, gsi)
+                        {
                             telemetry.irqs_injected.fetch_add(1, Ordering::Relaxed);
                         }
+                    }
+                    if d.serial.irq_pending()
+                        && d.irq.gsi_matches_vector(COM1_IRQ, eoi_vec)
+                        && d.irq.inject_gsi(partition, COM1_IRQ)
+                    {
+                        telemetry.irqs_injected.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -846,7 +912,39 @@ impl VmDevices {
         let is_write = mem.Direction != 0;
         let size = (mem.AccessSize as usize).clamp(1, 8);
 
-        // VirtIO-PCI Modern BAR0 MMIO apertures (`0xC000_0000 .. 0xC020_0000`).
+        // Guest RAM (`0..low_map`) — required when WinHvEmulation emulates string PIO (`rep ins/outs`)
+        // or MMIO-to-RAM instructions (`rep movs`).
+        if gpa
+            .checked_add(size as u64)
+            .is_some_and(|end| end <= self.low_map as u64)
+        {
+            if is_write {
+                let _ = self.ram.write_bytes(gpa, &mem.Data[..size]);
+            } else {
+                mem.Data = [0u8; 8];
+                let _ = self.ram.read_bytes(gpa, &mut mem.Data[..size]);
+            }
+            return;
+        }
+
+        // Direct shared framebuffer (`FRAMEBUFFER_GPA .. +fb.len()`).
+        let fb_end = FRAMEBUFFER_GPA.saturating_add(self.fb.len() as u64);
+        if gpa >= FRAMEBUFFER_GPA
+            && gpa
+                .checked_add(size as u64)
+                .is_some_and(|end| end <= fb_end)
+        {
+            let off = gpa - FRAMEBUFFER_GPA;
+            if is_write {
+                self.fb.write_rgba_slice(off as usize, &mem.Data[..size]);
+            } else {
+                mem.Data = [0u8; 8];
+                let _ = self.fb.read_raw_at(off, &mut mem.Data[..size]);
+            }
+            return;
+        }
+
+        // VirtIO-PCI Modern BAR0 MMIO apertures (`0xC000_0000 ..`).
         if self.pci.handles_mmio(gpa) {
             if is_write {
                 let data = &mem.Data[..size];

@@ -4,9 +4,15 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/valkyr.ico");
         res.set("ProductName", "Valkyr");
+        res.set("CompanyName", "swiftxzs");
+        res.set("InternalName", "valkyr");
+        res.set("OriginalFilename", "valkyr.exe");
         res.set("FileDescription", "Valkyr — Pure-Rust Windows Android Emulator");
         res.set("LegalCopyright", "Copyright (c) 2026 swiftxzs");
         if let Err(e) = res.compile() {
+            if std::env::var("PROFILE").as_deref() == Ok("release") {
+                panic!("winresource failed during release build (rc.exe required): {e}");
+            }
             println!("cargo:warning=winresource icon embed skipped: {e}");
         }
     }

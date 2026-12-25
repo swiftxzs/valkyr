@@ -14,25 +14,33 @@ use windows::Win32::Graphics::Gdi::{
     BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, DrawTextW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FONT_CHARSET,
     FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_BOLD, FW_MEDIUM, GetDC, GetMonitorInfoW,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromRect, ReleaseDC, SelectObject, SetBkMode,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ReleaseDC, SelectObject, SetBkMode,
     SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-    PM_REMOVE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PM_REMOVE, PeekMessageW,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::PCWSTR;
 
 #[derive(Clone)]
 pub struct HudState {
     pub visible: bool,
+    /// Outer emulator window rect (for placing the floating status pill cleanly outside).
     pub target_rect: RECT,
+    /// Exact client-area screen rect of the Android viewport (excludes DWM border & titlebar).
+    pub client_rect: RECT,
+    /// Monitor DPI of the emulator window (96 = 100%, 144 = 150%, 192 = 200%).
+    pub dpi: u32,
     pub mode: InputMode,
     pub cursor_lock: bool,
     pub profile: KeymapProfile,
+    /// Content version (incremented on mode/profile/cursor_lock/size/dpi change, NOT pure moves).
+    pub content_version: u64,
+    /// Position version (incremented whenever window moves or content changes).
     pub version: u64,
 }
 
@@ -41,9 +49,12 @@ impl HudState {
         Self {
             visible: false,
             target_rect: RECT::default(),
+            client_rect: RECT::default(),
+            dpi: 96,
             mode: InputMode::Joystick,
             cursor_lock: false,
             profile,
+            content_version: 0,
             version: 0,
         }
     }
@@ -66,6 +77,136 @@ unsafe extern "system" fn overlay_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+struct HudLayout {
+    dst_x: i32,
+    dst_y: i32,
+    width: i32,
+    height: i32,
+    pill_x: i32,
+    pill_y: i32,
+    pill_w: i32,
+    bar_h: i32,
+    client_offset_x: i32,
+    client_offset_y: i32,
+    client_w: i32,
+    client_h: i32,
+    dpi_scale: f32,
+    draw_keycaps: bool,
+}
+
+fn compute_layout(st: &HudState) -> HudLayout {
+    let dpi_scale = (st.dpi.max(96) as f32 / 96.0).clamp(1.0, 3.0);
+    let win_w = (st.target_rect.right - st.target_rect.left).clamp(320, 7680);
+    let bar_h = (28.0 * dpi_scale).round() as i32;
+    let bar_gap = (8.0 * dpi_scale).round() as i32;
+    let bar_band = bar_h + bar_gap;
+
+    let draw_keycaps = st.mode == InputMode::Joystick;
+    let base_pill_w = if st.cursor_lock { 468.0 } else { 392.0 };
+    let pill_w = (base_pill_w * dpi_scale).round() as i32;
+
+    let work = unsafe {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let hmon = MonitorFromRect(&st.target_rect, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            }
+        }
+    };
+
+    let clamp_x = |x: i32| -> i32 {
+        let max_x = (work.right - pill_w - 4).max(work.left + 4);
+        x.clamp(work.left + 4, max_x)
+    };
+    let clamp_y = |y: i32| -> i32 {
+        let max_y = (work.bottom - bar_h - 4).max(work.top + 4);
+        y.clamp(work.top + 4, max_y)
+    };
+
+    let centered_x = clamp_x(st.target_rect.left + (win_w - pill_w) / 2);
+
+    // Placement priority — strictly OUTSIDE the game viewport:
+    let (pill_sx, pill_sy) = if st.target_rect.top - bar_band >= work.top {
+        (centered_x, st.target_rect.top - bar_band)
+    } else if st.target_rect.bottom + bar_band <= work.bottom {
+        (centered_x, st.target_rect.bottom + bar_gap)
+    } else if st.target_rect.right + bar_gap + pill_w <= work.right {
+        (st.target_rect.right + bar_gap, clamp_y(st.target_rect.top + 10))
+    } else if st.target_rect.left - bar_gap - pill_w >= work.left {
+        (
+            st.target_rect.left - bar_gap - pill_w,
+            clamp_y(st.target_rect.top + 10),
+        )
+    } else {
+        (centered_x, work.top + 2)
+    };
+
+    let client = if (st.client_rect.right - st.client_rect.left) >= 100
+        && (st.client_rect.bottom - st.client_rect.top) >= 100
+    {
+        st.client_rect
+    } else {
+        let title_h = (32.0 * dpi_scale).round() as i32;
+        RECT {
+            left: st.target_rect.left,
+            top: st.target_rect.top + title_h,
+            right: st.target_rect.right,
+            bottom: st.target_rect.bottom,
+        }
+    };
+    let client_w = (client.right - client.left).max(100);
+    let client_h = (client.bottom - client.top).max(100);
+
+    if !draw_keycaps {
+        HudLayout {
+            dst_x: pill_sx,
+            dst_y: pill_sy,
+            width: pill_w,
+            height: bar_h,
+            pill_x: 0,
+            pill_y: 0,
+            pill_w,
+            bar_h,
+            client_offset_x: 0,
+            client_offset_y: 0,
+            client_w,
+            client_h,
+            dpi_scale,
+            draw_keycaps,
+        }
+    } else {
+        let ux0 = client.left.min(pill_sx);
+        let uy0 = client.top.min(pill_sy);
+        let ux1 = client.right.max(pill_sx + pill_w);
+        let uy1 = client.bottom.max(pill_sy + bar_h);
+        HudLayout {
+            dst_x: ux0,
+            dst_y: uy0,
+            width: (ux1 - ux0).clamp(pill_w, 7680),
+            height: (uy1 - uy0).clamp(bar_h, 4320),
+            pill_x: pill_sx - ux0,
+            pill_y: pill_sy - uy0,
+            pill_w,
+            bar_h,
+            client_offset_x: client.left - ux0,
+            client_offset_y: client.top - uy0,
+            client_w,
+            client_h,
+            dpi_scale,
+            draw_keycaps,
+        }
+    }
 }
 
 fn run_overlay_loop(state: Arc<Mutex<HudState>>, stop: Arc<AtomicBool>) {
@@ -108,6 +249,8 @@ fn run_overlay_loop(state: Arc<Mutex<HudState>>, stop: Arc<AtomicBool>) {
     };
 
     let mut last_ver = u64::MAX;
+    let mut last_content_ver = u64::MAX;
+    let mut last_dims: (i32, i32, i32, i32) = (0, 0, 0, 0); // (w, h, pill_x, pill_y)
     let mut is_shown = false;
 
     while !stop.load(Ordering::Acquire) {
@@ -133,8 +276,35 @@ fn run_overlay_loop(state: Arc<Mutex<HudState>>, stop: Arc<AtomicBool>) {
                     is_shown = false;
                 }
             } else if st.version != last_ver || !is_shown {
+                let layout = compute_layout(&st);
+                let cur_dims = (layout.width, layout.height, layout.pill_x, layout.pill_y);
+                let need_full_redraw =
+                    !is_shown || st.content_version != last_content_ver || cur_dims != last_dims;
+                if need_full_redraw {
+                    render_layered_hud(hwnd, &st, &layout);
+                    last_content_ver = st.content_version;
+                    last_dims = cur_dims;
+                } else {
+                    // Fast zero-allocation move when only `(dst_x, dst_y)` shifted!
+                    let dst_pos = POINT {
+                        x: layout.dst_x,
+                        y: layout.dst_y,
+                    };
+                    unsafe {
+                        let _ = UpdateLayeredWindow(
+                            hwnd,
+                            None,
+                            Some(&dst_pos),
+                            None,
+                            None,
+                            None,
+                            COLORREF(0),
+                            None,
+                            ULW_ALPHA,
+                        );
+                    }
+                }
                 last_ver = st.version;
-                render_layered_hud(hwnd, &st);
                 if !is_shown {
                     unsafe {
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -260,8 +430,8 @@ fn draw_circle_ring(
     }
 }
 
-/// Fix GDI `DrawTextW` alpha channel (GDI sets alpha=0 on pixels it paints; restore full alpha
-/// and preserve dark background opacity so antialiased glyphs never punch transparent holes).
+/// Fix GDI `DrawTextW` alpha channel so every painted glyph pixel satisfies premultiplied
+/// `AC_SRC_ALPHA` invariants (`R,G,B <= A`) with zero additive fringe artifacts in DWM.
 fn fix_gdi_text_alpha(buf: &mut [u32], w: usize, h: usize, rc: RECT, min_alpha: u8) {
     let x0 = rc.left.max(0) as usize;
     let y0 = rc.top.max(0) as usize;
@@ -280,16 +450,16 @@ fn fix_gdi_text_alpha(buf: &mut [u32], w: usize, h: usize, rc: RECT, min_alpha: 
                     *p = premul_bgra(r, g, b, lum.max(220));
                 } else if min_alpha > 0 {
                     *p = premul_bgra(11, 14, 20, min_alpha);
+                } else {
+                    // Never leave non-zero RGB with alpha == 0 on transparent backgrounds!
+                    *p = 0;
                 }
             }
         }
     }
 }
 
-fn render_layered_hud(hwnd: HWND, st: &HudState) {
-    let win_w = (st.target_rect.right - st.target_rect.left).clamp(320, 3840);
-    let win_h = (st.target_rect.bottom - st.target_rect.top).clamp(240, 2160);
-
+fn render_layered_hud(hwnd: HWND, st: &HudState, layout: &HudLayout) {
     let (mode_txt, accent_rgb) = match st.mode {
         InputMode::Joystick => ("VALKYR  ·  JOYSTICK", (16u8, 185u8, 129u8)),
         InputMode::External => ("VALKYR  ·  EXTERNAL KB", (56u8, 189u8, 248u8)),
@@ -301,90 +471,11 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
         format!("{mode_txt}  ·  [F8 Mode]  [F11 Rotate]  [F10 HUD]")
     };
 
-    const BAR_H: i32 = 28;
-    const BAR_GAP: i32 = 8;
-    const BAR_BAND: i32 = BAR_H + BAR_GAP;
-
-    let draw_keycaps = st.mode == InputMode::Joystick;
-    let pill_w = if st.cursor_lock { 468 } else { 392 };
-
-    // Query the monitor work area containing the emulator window so we always place the
-    // status pill cleanly OUTSIDE the game display (and never off-screen or behind taskbar).
-    let work = unsafe {
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let hmon = MonitorFromRect(&st.target_rect, MONITOR_DEFAULTTONEAREST);
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            mi.rcWork
-        } else {
-            RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1040,
-            }
-        }
-    };
-
-    let clamp_x = |x: i32| -> i32 {
-        let max_x = (work.right - pill_w - 4).max(work.left + 4);
-        x.clamp(work.left + 4, max_x)
-    };
-    let clamp_y = |y: i32| -> i32 {
-        let max_y = (work.bottom - BAR_H - 4).max(work.top + 4);
-        y.clamp(work.top + 4, max_y)
-    };
-
-    let centered_x = clamp_x(st.target_rect.left + (win_w - pill_w) / 2);
-
-    // Placement priority — strictly OUTSIDE the game viewport:
-    // 1. Above the emulator window
-    // 2. Below the emulator window
-    // 3. To the right of the emulator window (ideal for tall portrait games like Subway Surfers)
-    // 4. To the left of the emulator window
-    // 5. Fallback only if borderless fullscreen covers the entire monitor
-    let (pill_sx, pill_sy) = if st.target_rect.top - BAR_BAND >= work.top {
-        (centered_x, st.target_rect.top - BAR_BAND)
-    } else if st.target_rect.bottom + BAR_BAND <= work.bottom {
-        (centered_x, st.target_rect.bottom + BAR_GAP)
-    } else if st.target_rect.right + BAR_GAP + pill_w <= work.right {
-        (st.target_rect.right + BAR_GAP, clamp_y(st.target_rect.top + 10))
-    } else if st.target_rect.left - BAR_GAP - pill_w >= work.left {
-        (
-            st.target_rect.left - BAR_GAP - pill_w,
-            clamp_y(st.target_rect.top + 10),
-        )
-    } else {
-        (centered_x, work.top + 2)
-    };
-
-    // When NOT in Joystick mode (External KB / Manual), size the overlay strictly to the
-    // compact floating status pill OUTSIDE the emulator window so zero overlay pixels
-    // ever touch the game display (preserves 100% Windows 11 Direct Flip!).
-    let (dst_x, dst_y, width, height, pill_x, pill_y, game_offset_x, game_offset_y) =
-        if !draw_keycaps {
-            (pill_sx, pill_sy, pill_w, BAR_H, 0, 0, 0, 0)
-        } else {
-            let ux0 = st.target_rect.left.min(pill_sx);
-            let uy0 = st.target_rect.top.min(pill_sy);
-            let ux1 = st.target_rect.right.max(pill_sx + pill_w);
-            let uy1 = st.target_rect.bottom.max(pill_sy + BAR_H);
-            (
-                ux0,
-                uy0,
-                (ux1 - ux0).clamp(pill_w, 4096),
-                (uy1 - uy0).clamp(BAR_H, 2560),
-                pill_sx - ux0,
-                pill_sy - uy0,
-                st.target_rect.left - ux0,
-                st.target_rect.top - uy0,
-            )
-        };
-
+    let width = layout.width;
+    let height = layout.height;
     let w = width as usize;
     let h = height as usize;
+    let s = layout.dpi_scale;
 
     unsafe {
         let screen_dc = GetDC(None);
@@ -417,7 +508,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
 
         let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
         let font_sm = CreateFontW(
-            -13,
+            -(13.0 * s).round() as i32,
             0,
             0,
             0,
@@ -433,7 +524,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
             PCWSTR(face.as_ptr()),
         );
         let font_xs = CreateFontW(
-            -11,
+            -(11.0 * s).round() as i32,
             0,
             0,
             0,
@@ -456,19 +547,19 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
             pixels,
             w,
             h,
-            pill_x,
-            pill_y,
-            pill_w,
-            BAR_H,
-            12,
+            layout.pill_x,
+            layout.pill_y,
+            layout.pill_w,
+            layout.bar_h,
+            (12.0 * s).round() as i32,
             (11, 14, 20, 225),
             (accent_rgb.0, accent_rgb.1, accent_rgb.2, 230),
         );
         let mut pill_rc = RECT {
-            left: pill_x,
-            top: pill_y,
-            right: pill_x + pill_w,
-            bottom: pill_y + BAR_H,
+            left: layout.pill_x,
+            top: layout.pill_y,
+            right: layout.pill_x + layout.pill_w,
+            bottom: layout.pill_y + layout.bar_h,
         };
         SetTextColor(
             mem_dc,
@@ -487,17 +578,19 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
         );
         fix_gdi_text_alpha(pixels, w, h, pill_rc, 225);
 
-        // --- 2. Keycap & Joystick Overlays (only in Joystick mode) ---
-        if draw_keycaps {
-            let content_left = game_offset_x as f32;
-            let content_top = game_offset_y as f32 + 32.0;
-            let content_h = (win_h as f32 - 32.0).max(100.0);
-            let content_w = win_w as f32;
+        // --- 2. Keycap & Joystick Overlays (only in Joystick mode, aligned to exact client rect) ---
+        if layout.draw_keycaps {
+            let content_left = layout.client_offset_x as f32;
+            let content_top = layout.client_offset_y as f32;
+            let content_w = layout.client_w as f32;
+            let content_h = layout.client_h as f32;
 
-            // WASD Joystick ring
+            // WASD Joystick ring (true proportional radius without artificial 96px cap)
             let jx = (content_left + st.profile.joystick.cx * content_w) as i32;
             let jy = (content_top + st.profile.joystick.cy * content_h) as i32;
-            let jr = (st.profile.joystick.radius * content_w).clamp(24.0, 96.0) as i32;
+            let jr = (st.profile.joystick.radius * content_w)
+                .clamp(24.0 * s, (content_w.min(content_h) * 0.35).max(32.0 * s))
+                as i32;
             draw_circle_ring(
                 pixels,
                 w,
@@ -508,15 +601,22 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
                 (16, 185, 129, 26),
                 (16, 185, 129, 170),
             );
+            let jhalf_w = (30.0 * s).round() as i32;
+            let jhalf_h = (11.0 * s).round() as i32;
             let mut jrc = RECT {
-                left: jx - 28,
-                top: jy - 10,
-                right: jx + 28,
-                bottom: jy + 10,
+                left: jx - jhalf_w,
+                top: jy - jhalf_h,
+                right: jx + jhalf_w,
+                bottom: jy + jhalf_h,
             };
             SetTextColor(mem_dc, COLORREF(0x0081_B910)); // BGR emerald
             let mut jtxt: Vec<u16> = "WASD".encode_utf16().collect();
-            DrawTextW(mem_dc, &mut jtxt, &mut jrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(
+                mem_dc,
+                &mut jtxt,
+                &mut jrc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
             fix_gdi_text_alpha(pixels, w, h, jrc, 0);
 
             // Mouse-Look reticle
@@ -534,20 +634,22 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
                     h,
                     mx,
                     my,
-                    16,
+                    (16.0 * s).round() as i32,
                     (col.0, col.1, col.2, if st.cursor_lock { 48 } else { 22 }),
                     (col.0, col.1, col.2, 195),
                 );
             }
 
-            // Hotkey badges
+            // Hotkey badges (HiDPI scaled)
             let _ = SelectObject(mem_dc, font_xs.into());
+            let bh = (22.0 * s).round() as i32;
+            let brad = (5.0 * s).round() as i32;
             for tap in &st.profile.taps {
                 let tx = (content_left + tap.x * content_w) as i32;
                 let ty = (content_top + tap.y * content_h) as i32;
                 let key_lbl = vk_to_name(tap.vk).unwrap_or_else(|| "?".into());
-                let bw = ((key_lbl.len() as i32) * 7 + 16).clamp(28, 60);
-                let bh = 22;
+                let bw = (((key_lbl.len() as f32) * 7.0 + 16.0) * s)
+                    .clamp(28.0 * s, 68.0 * s) as i32;
                 let border = if tap.skill_shot {
                     (56, 189, 248, 210)
                 } else {
@@ -561,7 +663,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
                     ty - bh / 2,
                     bw,
                     bh,
-                    5,
+                    brad,
                     (12, 16, 23, 175),
                     border,
                 );
@@ -580,12 +682,20 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
                     },
                 );
                 let mut ktxt: Vec<u16> = key_lbl.encode_utf16().collect();
-                DrawTextW(mem_dc, &mut ktxt, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(
+                    mem_dc,
+                    &mut ktxt,
+                    &mut trc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
                 fix_gdi_text_alpha(pixels, w, h, trc, 175);
             }
         }
 
-        let dst_pos = POINT { x: dst_x, y: dst_y };
+        let dst_pos = POINT {
+            x: layout.dst_x,
+            y: layout.dst_y,
+        };
         let src_pos = POINT { x: 0, y: 0 };
         let size = SIZE {
             cx: width,

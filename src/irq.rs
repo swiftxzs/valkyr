@@ -26,6 +26,7 @@ pub struct IoApic {
     ioregsel: u32,
     id: u32,
     redtbl: [u64; IOAPIC_NUM_PINS],
+    programmed: [bool; IOAPIC_NUM_PINS],
 }
 
 impl IoApic {
@@ -35,6 +36,7 @@ impl IoApic {
             ioregsel: 0,
             id: 0,
             redtbl: [1u64 << 16; IOAPIC_NUM_PINS],
+            programmed: [false; IOAPIC_NUM_PINS],
         }
     }
 
@@ -82,6 +84,7 @@ impl IoApic {
             0x10..=0x3F => {
                 let idx = ((reg - 0x10) / 2) as usize;
                 if idx < IOAPIC_NUM_PINS {
+                    self.programmed[idx] = true;
                     if (reg & 1) == 0 {
                         // Preserve read-only delivery status (bit 12) and remote IRR (bit 14).
                         let ro_mask = (1u64 << 12) | (1u64 << 14);
@@ -95,6 +98,11 @@ impl IoApic {
             }
             _ => {}
         }
+    }
+
+    /// Returns true once the guest OS has programmed this IOAPIC redirection pin.
+    pub fn is_programmed(&self, gsi: u8) -> bool {
+        self.programmed.get(gsi as usize).copied().unwrap_or(false)
     }
 
     /// Resolve a GSI through the IOAPIC redirection table if unmasked and programmed.
@@ -223,24 +231,31 @@ impl IrqController {
         true
     }
 
-    /// Resolve a GSI via IOAPIC first, falling back to 8259 PIC if unmasked.
+    /// Resolve a GSI via IOAPIC first, falling back to 8259 PIC only if the pin
+    /// has not yet been programmed in the IOAPIC (early boot).
     pub fn resolve_gsi(&self, gsi: u8) -> Option<IrqDelivery> {
         if let Some(d) = self.ioapic.route(gsi) {
             return Some(d);
         }
+        // If the guest explicitly programmed and masked this IOAPIC pin, respect the mask.
+        if self.ioapic.is_programmed(gsi) {
+            return None;
+        }
         // Fallback to legacy 8259 PIC if OS unmasked that line (early boot).
-        if gsi < 8 && (self.pic_master.imr & (1 << gsi)) == 0 {
+        // Per MADT ISO, ISA IRQ 0 (PIT) maps to GSI 2, not the master PIC cascade pin (IRQ 2).
+        let pic_irq = if gsi == 2 { 0 } else { gsi };
+        if pic_irq < 8 && (self.pic_master.imr & (1 << pic_irq)) == 0 {
             return Some(IrqDelivery {
-                vector: (self.pic_master.vector_offset + gsi) as u32,
+                vector: self.pic_master.vector_offset.wrapping_add(pic_irq) as u32,
                 dest_apic_id: 0,
                 delivery_mode: 0,
                 dest_logical: false,
                 level_triggered: false,
             });
         }
-        if (8..16).contains(&gsi) && (self.pic_slave.imr & (1 << (gsi - 8))) == 0 {
+        if (8..16).contains(&pic_irq) && (self.pic_slave.imr & (1 << (pic_irq - 8))) == 0 {
             return Some(IrqDelivery {
-                vector: (self.pic_slave.vector_offset + (gsi - 8)) as u32,
+                vector: self.pic_slave.vector_offset.wrapping_add(pic_irq - 8) as u32,
                 dest_apic_id: 0,
                 delivery_mode: 0,
                 dest_logical: false,
@@ -248,6 +263,12 @@ impl IrqController {
             });
         }
         None
+    }
+
+    /// True if `gsi` currently resolves to the given LAPIC vector.
+    pub fn gsi_matches_vector(&self, gsi: u8, vector: u8) -> bool {
+        self.resolve_gsi(gsi)
+            .is_some_and(|d| d.vector == vector as u32)
     }
 
     /// Deliver `gsi` into the WHPX partition via XApic (`WHvRequestInterrupt`).

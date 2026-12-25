@@ -101,9 +101,7 @@ impl PcPlatform {
             p if p == ACPI_PM1A_CNT_PORT => Some(self.pm1a_cnt as u32),
             // 32-bit 3.579545 MHz ACPI PM Timer (FADT PM_TMR_BLK)
             p if p == ACPI_PM_TIMER_PORT => {
-                let nanos = self.boot_time.elapsed().as_nanos() as u64;
-                let ticks = (nanos.saturating_mul(ACPI_PM_FREQ_HZ)) / 1_000_000_000;
-                Some(ticks as u32)
+                Some(Self::acpi_pm_ticks_from_nanos(self.boot_time.elapsed().as_nanos()))
             }
             // COM2..COM4 absent
             0x2F8..=0x2FF | 0x3E8..=0x3EF | 0x2E8..=0x2EF => Some(0x00),
@@ -200,9 +198,16 @@ impl PcPlatform {
         }
     }
 
+    pub fn acpi_pm_ticks_from_nanos(nanos: u128) -> u32 {
+        ((nanos.saturating_mul(u128::from(ACPI_PM_FREQ_HZ))) / 1_000_000_000) as u32
+    }
+
+    pub fn pit_ticks_from_nanos(nanos: u128) -> u64 {
+        ((nanos.saturating_mul(u128::from(PIT_FREQ_HZ))) / 1_000_000_000) as u64
+    }
+
     fn pit_ticks_elapsed(start: Instant) -> u64 {
-        let nanos = start.elapsed().as_nanos() as u64;
-        (nanos.saturating_mul(PIT_FREQ_HZ)) / 1_000_000_000
+        Self::pit_ticks_from_nanos(start.elapsed().as_nanos())
     }
 
     fn pit_ch2_expired(&self) -> bool {

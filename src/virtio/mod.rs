@@ -168,13 +168,23 @@ impl<D: VirtioDevice> VirtioMmio<D> {
             REG_DRIVER_FEATURES_SEL => self.driver_features_sel = val,
             REG_QUEUE_SEL => self.queue_sel = val as usize,
             REG_QUEUE_NUM => {
-                if let Some(q) = self.queues.get_mut(self.queue_sel) {
-                    q.size = (val as u16).min(q.max_size);
+                if let Some(q) = self.queues.get_mut(self.queue_sel)
+                    && val <= q.max_size as u32
+                    && (val == 0 || val.is_power_of_two())
+                {
+                    q.size = val as u16;
                 }
             }
             REG_QUEUE_READY => {
                 if let Some(q) = self.queues.get_mut(self.queue_sel) {
-                    q.ready = val != 0;
+                    if val != 0 {
+                        if q.size == 0 {
+                            q.size = q.max_size;
+                        }
+                        q.ready = q.size > 0 && q.size.is_power_of_two();
+                    } else {
+                        q.ready = false;
+                    }
                 }
             }
             REG_QUEUE_NOTIFY => {
@@ -191,10 +201,13 @@ impl<D: VirtioDevice> VirtioMmio<D> {
             REG_STATUS => {
                 self.status = val;
                 if val == 0 {
+                    self.device_features_sel = 0;
+                    self.driver_features_sel = 0;
+                    self.driver_features = 0;
+                    self.queue_sel = 0;
                     self.interrupt_status = 0;
                     for q in &mut self.queues {
-                        q.ready = false;
-                        q.last_avail_idx = 0;
+                        q.reset();
                     }
                 }
             }
@@ -235,6 +248,7 @@ impl<D: VirtioDevice> VirtioMmio<D> {
 
     /// Proactively pump queue `queue_idx` (e.g., when host pushes new input/console events).
     /// Returns true if buffers were completed and an IRQ should be injected.
+    #[allow(dead_code)]
     pub fn pump_queue(&mut self, queue_idx: usize, mem: &mut GuestMemory) -> bool {
         if let Some(q) = self.queues.get_mut(queue_idx)
             && q.ready
