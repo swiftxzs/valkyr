@@ -27,7 +27,7 @@
   <a href="#documentation">Docs</a>
 </p>
 
-![Schematic showcase of Valkyr: WHPX + RTX Vulkan 1.4 120 FPS Android engine, interactive 125 Hz multi-touch Keymap Studio, and pure-Rust VirtIO-PCI SMP VMM](docs/images/valkyr-showcase.svg)
+![Schematic showcase of Valkyr: Google Android Emulator (WHPX + RTX Vulkan 1.4) up to 240 FPS, 3-mode input studio (Joystick, External Keyboard, Runner Swipe), and Phone Model Spoofer + Multi-Instance manager](docs/images/valkyr-showcase.svg)
 
 **Valkyr** is a single-binary (~4 MB) native Rust Windows Android gaming studio with **no Electron, no bundled browser, and zero telemetry**. It pairs a fast `egui` launcher with **Google's official Android Emulator (`WHPX` + `gfxstream` Vulkan 1.4)** running unmodified Android 12L–16 Google Play Store + ARM64 images — automatically forcing NVIDIA/discrete High-Performance GPU selection, P-core process priority, stripped idle peripherals, 1024 MB ART heap, and 60/120/165/240 Hz fixed performance mode.
 
@@ -40,7 +40,7 @@
 | **Android Instances & Multi-Instance** | Switch between **Android 12L, 13, 14, 15, and 16** across **Google Play + ARM64** (`libndk_translation`) and clean **AOSP** images with live download progress bars. Run **multiple Android windows simultaneously** on auto-assigned ports (`5554`, `5556`, ...), drag-and-drop `.apk` files straight onto the window to install, and persist all settings automatically in `settings.cfg`. | `Multi-Instance` · `APK Drag-Drop` |
 | **Phone Spoofer, Performance & Debloat** | Spoof flagship gaming phone profiles (**ASUS ROG Phone 8 Pro**, **Samsung Galaxy S24 Ultra**, **RedMagic 9 Pro**, **OnePlus 12**, **Google Pixel 8 Pro**), tune `2–8` vCPUs, `2–8 GB` RAM, `720p–1080p`, **60 / 120 / 165 / 240 FPS**, live **Portrait / Landscape rotation (`F11`)**, and **Quick-Boot (~4s)**. Forces Windows High-Performance RTX GPU + P-core priority + Android Sustained Max Performance + 1-click reversible Gaming Debloat. | `Up to 240 FPS` · `Live Rotate (F11)` |
 | **3-Mode Input, FPS Lock, MOBA & Runner** | Switch live (`F8` or 1-click) between **`Joystick`** (`FPS`, `MOBA`, `Action`, and **`Runner`** flick-swipes for Subway Surfers), **`External KB`** (physical USB/BT hardware keyboard via Linux `EV_KEY`), and **`Manual`**. Includes **True FPS Cursor-Lock + Left-Click Fire (`~`)**, **MOBA Skill-Shot Aiming**, **click-through HUD (`F10`)**, and full **Keymap Studio** rebinding. | `FPS / MOBA / Runner` · `External KB` |
-| **Built-in Pure-Rust WHPX VMM** | Zero-driver hardware virtualization via `WinHvPlatform.dll` + `WinHvEmulation.dll`, 4-vCPU SMP with in-kernel `XApic`, full `VirtIO-PCI Modern` device bus, `VirtioVsock` host TCP `127.0.0.1:5555` ↔ guest `adbd` bridge, and a Win32 + Direct3D 11 DXGI Flip-Model presenter. | `Zero Drivers` · `1,690 Guest FPS` |
+| **Windows x64 MSI & Zero Bloat** | Per-user WiX 5 `.msi` installer (`~2.4 MB`, zero UAC prompt, Start Menu & Desktop shortcuts, `PATH` integration), `windows_subsystem = "windows"` zero-console GUI launch, silent background ADB/extractor subprocesses, and automatic legacy data migration. | `~2.4 MB MSI` · `Zero Telemetry` |
 
 ## Screenshots
 
@@ -162,10 +162,9 @@ cargo build --release
 
 </details>
 
-### Verified Benchmarks (Windows 11 · Intel i7-14650HX · NVIDIA RTX 5070 Laptop GPU)
-- **Play Store + ARM64 Gaming Mode:** Warm boot to `sys.boot_completed = 1` in **`22s`** (Quick-Boot snapshots for subsequent restarts), `6 vCPUs`, `4 GiB RAM`, **RTX 5070 Vulkan 1.4.357**, verified `ro.product.cpu.abilist = x86_64,arm64-v8a` & `libndk_translation.so`.
-- **Pure-Rust WHPX VMM (`--android 34 --pure-rust`):** Official Android 14 GKI on 4-vCPU SMP + 8 VirtIO-PCI Modern devices + live `adb shell` over `VirtioVsock`.
-- **WHPX 120-frame headless benchmark:** `120` frames (`960×540`) in **`71 ms`** (**`1,690.1 guest FPS`**).
+### Verified Setup (Windows 11 · Intel i7-14650HX · NVIDIA RTX 5070 Laptop GPU)
+- **Google Android Emulator (`WHPX` + Vulkan 1.4 `gfxstream`):** Warm boot to `sys.boot_completed = 1` in **`22s`** (Quick-Boot snapshots for ~4s restarts), forced NVIDIA RTX 5070 High-Performance GPU + Flip-Model (`UserGpuPreferences`), P-core priority, `1024 MB` ART heap, `60 / 120 / 165 / 240 FPS`, verified `ro.product.cpu.abilist = x86_64,arm64-v8a` & `libndk_translation.so`.
+- **Single-binary footprint:** `~4.0 MB` portable `valkyr.exe`, `~2.4 MB` per-user WiX 5 `.msi` installer, zero Electron/WebView bloat, zero background daemons.
 
 ## Documentation
 
