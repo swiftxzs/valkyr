@@ -265,44 +265,13 @@ pub fn build_gfxstream_avd_command(
             .map_err(|e| format!("Failed to create system-images parent dir: {e}"))?;
     }
 
-    // Recreate junctions if broken (e.g. after migrating DroidVM -> Valkyr directory).
-    if sysimg_link.exists() && fs::read_dir(&sysimg_link).is_err() {
-        let _ = fs::remove_dir(&sysimg_link);
-    }
-    if !sysimg_link.exists() {
-        let status = Command::new("cmd.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &sysimg_link.to_string_lossy(),
-                &installed.dir.to_string_lossy(),
-            ])
-            .status()
-            .map_err(|e| format!("mklink /J failed: {e}"))?;
-        if !status.success() {
-            return Err(format!("Failed to create system-image junction ({status})"));
-        }
-    }
+    // Replace broken/stale NTFS junctions (e.g. after migrating DroidVM -> Valkyr).
+    // Note: `Path::exists()` returns `false` on broken junctions, so use `symlink_metadata`!
+    ensure_junction(&sysimg_link, &installed.dir)?;
 
     if let Some(emu_dir) = emulator_exe.parent() {
         let emu_link = sdk_root.join("emulator");
-        if emu_link.exists() && fs::read_dir(&emu_link).is_err() {
-            let _ = fs::remove_dir(&emu_link);
-        }
-        if !emu_link.exists() {
-            let _ = Command::new("cmd.exe")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "/C",
-                    "mklink",
-                    "/J",
-                    &emu_link.to_string_lossy(),
-                    &emu_dir.to_string_lossy(),
-                ])
-                .status();
-        }
+        let _ = ensure_junction(&emu_link, emu_dir);
     }
 
     let playstore_enabled = opts.flavor == ImageFlavor::PlayStore;
@@ -450,6 +419,43 @@ pub fn build_gfxstream_avd_command(
         cmd.args(["-no-window", "-no-audio"]);
     }
     Ok((cmd, console_port))
+}
+
+fn ensure_junction(link: &Path, target: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(link).is_ok() {
+        // Keep intact junctions that already point to the right target; remove broken or stale ones.
+        let valid_same = fs::read_dir(link).is_ok()
+            && fs::canonicalize(link).ok() == fs::canonicalize(target).ok();
+        if valid_same {
+            return Ok(());
+        }
+        let _ = fs::remove_dir(link);
+        if fs::symlink_metadata(link).is_ok() {
+            let _ = Command::new("cmd.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/C", "rmdir", &link.to_string_lossy()])
+                .status();
+        }
+    }
+    let status = Command::new("cmd.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &link.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .status()
+        .map_err(|e| format!("mklink /J failed: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "Failed to create junction {} -> {} ({status})",
+            link.display(),
+            target.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Build the optimal low-latency WHPX + VirtIO command line for launching via `crosvm` / QEMU.
