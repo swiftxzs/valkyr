@@ -165,6 +165,8 @@ enum ResolutionPreset {
     Hd720,
     Hd900,
     Fhd1080,
+    Qhd1440,
+    Uhd4k,
 }
 
 impl ResolutionPreset {
@@ -173,6 +175,8 @@ impl ResolutionPreset {
             Self::Hd720 => (1280, 720),
             Self::Hd900 => (1600, 900),
             Self::Fhd1080 => (1920, 1080),
+            Self::Qhd1440 => (2560, 1440),
+            Self::Uhd4k => (3840, 2160),
         };
         if landscape { (w, h) } else { (h, w) }
     }
@@ -489,9 +493,11 @@ impl ValkyrLauncher {
                     }
                 }
                 "resolution" => {
-                    self.resolution = match v {
+                    self.resolution = match v.to_ascii_lowercase().as_str() {
                         "720" => ResolutionPreset::Hd720,
                         "1080" => ResolutionPreset::Fhd1080,
+                        "1440" | "2k" | "qhd" => ResolutionPreset::Qhd1440,
+                        "2160" | "4k" | "uhd" => ResolutionPreset::Uhd4k,
                         _ => ResolutionPreset::Hd900,
                     };
                 }
@@ -536,6 +542,8 @@ impl ValkyrLauncher {
             ResolutionPreset::Hd720 => "720",
             ResolutionPreset::Hd900 => "900",
             ResolutionPreset::Fhd1080 => "1080",
+            ResolutionPreset::Qhd1440 => "1440",
+            ResolutionPreset::Uhd4k => "2160",
         };
         let flv_slug = match self.selected_flavor {
             ImageFlavor::PlayStore => "playstore",
@@ -1831,6 +1839,7 @@ impl eframe::App for ValkyrLauncher {
             && let Some(hwnd) = find_launcher_hwnd()
         {
             apply_dark_titlebar(hwnd);
+            crate::taskbar::apply_to_window(hwnd);
             self.dark_chrome_applied = true;
         }
 
@@ -2667,6 +2676,8 @@ impl ValkyrLauncher {
                             (ResolutionPreset::Hd720, "720p"),
                             (ResolutionPreset::Hd900, "900p"),
                             (ResolutionPreset::Fhd1080, "1080p"),
+                            (ResolutionPreset::Qhd1440, "1440p"),
+                            (ResolutionPreset::Uhd4k, "4K"),
                         ],
                     );
 

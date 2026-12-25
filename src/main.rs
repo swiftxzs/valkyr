@@ -27,6 +27,7 @@ mod overlay;
 mod pc_devices;
 mod pci;
 mod serial;
+mod taskbar;
 mod updater;
 mod virtio;
 mod vmm;
@@ -126,6 +127,9 @@ fn run_probe() -> Result<(), String> {
 }
 
 fn main() {
+    // Unify Valkyr Launcher and all child Android Emulator windows under one Windows taskbar icon.
+    taskbar::init_process_aumid();
+
     // Enable Per-Monitor DPI Awareness v2 for both GUI and CLI modes so overlay & cursor coordinates
     // match Qt6 `emulator.exe` identically on 125%/150%/200% Windows scaling!
     unsafe {
@@ -999,6 +1003,16 @@ mod tests {
         assert!(android::is_quickboot_snapshot_corrupt(&base));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lcd_density_scales_cleanly_up_to_1440p_and_4k() {
+        assert_eq!(android::recommended_lcd_density(1280, 720), 320);
+        assert_eq!(android::recommended_lcd_density(1920, 1080), 320);
+        assert_eq!(android::recommended_lcd_density(2560, 1440), 420);
+        assert_eq!(android::recommended_lcd_density(1440, 2560), 420);
+        assert_eq!(android::recommended_lcd_density(3840, 2160), 560);
+        assert_eq!(android::recommended_lcd_density(2160, 3840), 560);
     }
 
     #[test]

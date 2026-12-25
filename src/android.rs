@@ -297,6 +297,7 @@ pub fn build_gfxstream_avd_command(
     // Home Screen & Play Store) instead of falling back to a portrait phone window.
     let lcd_w = opts.width;
     let lcd_h = opts.height;
+    let lcd_dpi = recommended_lcd_density(lcd_w, lcd_h);
     let skin_spec = format!("{lcd_w}x{lcd_h}");
     let tag_display = match opts.flavor {
         ImageFlavor::PlayStore => "Google Play",
@@ -361,7 +362,7 @@ pub fn build_gfxstream_avd_command(
          hw.gpu.mode=host\n\
          hw.initialOrientation={orientation}\n\
          hw.keyboard=yes\n\
-         hw.lcd.density=320\n\
+         hw.lcd.density={lcd_dpi}\n\
          hw.lcd.height={lcd_h}\n\
          hw.lcd.vsync={}\n\
          hw.lcd.width={lcd_w}\n\
@@ -486,6 +487,22 @@ pub fn is_quickboot_snapshot_corrupt(avd_dir: &Path) -> bool {
         return true;
     }
     false
+}
+
+/// Choose a crisp, proportional Android LCD density (`hw.lcd.density`) for any display size
+/// (based on the shorter edge so Landscape and Portrait orientations scale identically):
+/// - <= 1080p (720p / 900p / 1080p) -> 320 dpi
+/// - <= 1440p (QHD 2560x1440)       -> 420 dpi
+/// - >  1440p (4K UHD 3840x2160)    -> 560 dpi
+pub fn recommended_lcd_density(width: u32, height: u32) -> u32 {
+    let short_edge = width.min(height);
+    if short_edge <= 1080 {
+        320
+    } else if short_edge <= 1440 {
+        420
+    } else {
+        560
+    }
 }
 
 fn ensure_junction(link: &Path, target: &Path) -> Result<(), String> {

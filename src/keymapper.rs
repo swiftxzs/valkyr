@@ -1148,8 +1148,15 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
     let swap_profile = cfg.swap_profile;
     let stop = cfg.stop;
 
+    let mut branded_hwnd: isize = 0;
     let mut client = None;
     while !stop.load(Ordering::Acquire) {
+        if branded_hwnd == 0
+            && let Some(hwnd) = crate::taskbar::find_emulator_hwnd(console_port)
+            && crate::taskbar::apply_to_window(hwnd)
+        {
+            branded_hwnd = hwnd.0 as isize;
+        }
         if let Some(c) = ConsoleTouchClient::connect(console_port) {
             client = Some(c);
             break;
@@ -1204,9 +1211,22 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
     let mut tap_slots = TapSlotPool::new();
     let mut last_hud_rect = RECT::default();
     let mut hud_ver: u64 = 1;
+    let mut brand_tick: u32 = 0;
 
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(8)); // ~125 Hz poll
+
+        // Keep the child Android Emulator window bound to Valkyr's unified taskbar icon/AUMID.
+        brand_tick = brand_tick.wrapping_add(1);
+        if ((branded_hwnd == 0 && brand_tick.is_multiple_of(16))
+            || brand_tick.is_multiple_of(250))
+            && let Some(hwnd) = crate::taskbar::find_emulator_hwnd(console_port)
+        {
+            let raw = hwnd.0 as isize;
+            if raw != branded_hwnd && crate::taskbar::apply_to_window(hwnd) {
+                branded_hwnd = raw;
+            }
+        }
 
         let focus_opt = focused_emulator_info(console_port, emulator_pid);
         let is_focused = focus_opt.is_some();
