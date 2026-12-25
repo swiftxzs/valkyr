@@ -13,8 +13,9 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, DrawTextW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FONT_CHARSET,
-    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_BOLD, FW_MEDIUM, GetDC, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_BOLD, FW_MEDIUM, GetDC, GetMonitorInfoW,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromRect, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -278,8 +279,102 @@ fn fix_gdi_text_alpha(buf: &mut [u32], w: usize, h: usize, rc: RECT) {
 }
 
 fn render_layered_hud(hwnd: HWND, st: &HudState) {
-    let width = (st.target_rect.right - st.target_rect.left).clamp(320, 3840);
-    let height = (st.target_rect.bottom - st.target_rect.top).clamp(240, 2160);
+    let win_w = (st.target_rect.right - st.target_rect.left).clamp(320, 3840);
+    let win_h = (st.target_rect.bottom - st.target_rect.top).clamp(240, 2160);
+
+    let (mode_txt, accent_rgb) = match st.mode {
+        InputMode::Joystick => ("VALKYR  ·  JOYSTICK", (16u8, 185u8, 129u8)),
+        InputMode::External => ("VALKYR  ·  EXTERNAL KB", (56u8, 189u8, 248u8)),
+        InputMode::Manual => ("VALKYR  ·  MANUAL", (156u8, 165u8, 183u8)),
+    };
+    let status_label = if st.mode == InputMode::Joystick && st.cursor_lock {
+        format!("{mode_txt}  ·  AIM LOCK  [~ Unlock]  [F8 Mode]  [F10 HUD]")
+    } else {
+        format!("{mode_txt}  ·  [F8 Mode]  [F11 Rotate]  [F10 HUD]")
+    };
+
+    const BAR_H: i32 = 28;
+    const BAR_GAP: i32 = 8;
+    const BAR_BAND: i32 = BAR_H + BAR_GAP;
+
+    let draw_keycaps = st.mode == InputMode::Joystick;
+    let pill_w = if st.cursor_lock { 468 } else { 392 };
+
+    // Query the monitor work area containing the emulator window so we always place the
+    // status pill cleanly OUTSIDE the game display (and never off-screen or behind taskbar).
+    let work = unsafe {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let hmon = MonitorFromRect(&st.target_rect, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            }
+        }
+    };
+
+    let clamp_x = |x: i32| -> i32 {
+        let max_x = (work.right - pill_w - 4).max(work.left + 4);
+        x.clamp(work.left + 4, max_x)
+    };
+    let clamp_y = |y: i32| -> i32 {
+        let max_y = (work.bottom - BAR_H - 4).max(work.top + 4);
+        y.clamp(work.top + 4, max_y)
+    };
+
+    let centered_x = clamp_x(st.target_rect.left + (win_w - pill_w) / 2);
+
+    // Placement priority — strictly OUTSIDE the game viewport:
+    // 1. Above the emulator window
+    // 2. Below the emulator window
+    // 3. To the right of the emulator window (ideal for tall portrait games like Subway Surfers)
+    // 4. To the left of the emulator window
+    // 5. Fallback only if borderless fullscreen covers the entire monitor
+    let (pill_sx, pill_sy) = if st.target_rect.top - BAR_BAND >= work.top {
+        (centered_x, st.target_rect.top - BAR_BAND)
+    } else if st.target_rect.bottom + BAR_BAND <= work.bottom {
+        (centered_x, st.target_rect.bottom + BAR_GAP)
+    } else if st.target_rect.right + BAR_GAP + pill_w <= work.right {
+        (st.target_rect.right + BAR_GAP, clamp_y(st.target_rect.top + 10))
+    } else if st.target_rect.left - BAR_GAP - pill_w >= work.left {
+        (
+            st.target_rect.left - BAR_GAP - pill_w,
+            clamp_y(st.target_rect.top + 10),
+        )
+    } else {
+        (centered_x, work.top + 2)
+    };
+
+    // When NOT in Joystick mode (External KB / Manual), size the overlay strictly to the
+    // compact floating status pill OUTSIDE the emulator window so zero overlay pixels
+    // ever touch the game display (preserves 100% Windows 11 Direct Flip!).
+    let (dst_x, dst_y, width, height, pill_x, pill_y, game_offset_x, game_offset_y) =
+        if !draw_keycaps {
+            (pill_sx, pill_sy, pill_w, BAR_H, 0, 0, 0, 0)
+        } else {
+            let ux0 = st.target_rect.left.min(pill_sx);
+            let uy0 = st.target_rect.top.min(pill_sy);
+            let ux1 = st.target_rect.right.max(pill_sx + pill_w);
+            let uy1 = st.target_rect.bottom.max(pill_sy + BAR_H);
+            (
+                ux0,
+                uy0,
+                (ux1 - ux0).clamp(pill_w, 4096),
+                (uy1 - uy0).clamp(BAR_H, 2560),
+                pill_sx - ux0,
+                pill_sy - uy0,
+                st.target_rect.left - ux0,
+                st.target_rect.top - uy0,
+            )
+        };
+
     let w = width as usize;
     let h = height as usize;
 
@@ -312,7 +407,6 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
         let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, w * h);
         pixels.fill(0);
 
-        // Prepare crisp Segoe UI fonts
         let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
         let font_sm = CreateFontW(
             -13,
@@ -349,21 +443,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
         let old_font = SelectObject(mem_dc, font_sm.into());
         SetBkMode(mem_dc, TRANSPARENT);
 
-        // --- 1. Top-Center Compact Status Pill ---
-        let (mode_txt, accent_rgb) = match st.mode {
-            InputMode::Joystick => ("VALKYR  ·  JOYSTICK", (16u8, 185u8, 129u8)),
-            InputMode::External => ("VALKYR  ·  EXTERNAL KB", (56u8, 189u8, 248u8)),
-            InputMode::Manual => ("VALKYR  ·  MANUAL", (156u8, 165u8, 183u8)),
-        };
-        let status_label = if st.mode == InputMode::Joystick && st.cursor_lock {
-            format!("{mode_txt}  ·  AIM LOCK  [~ Unlock]  [F8 Mode]  [F10 HUD]")
-        } else {
-            format!("{mode_txt}  ·  [F8 Mode]  [~ Aim]  [F10 HUD]")
-        };
-        let pill_w = if st.cursor_lock { 470 } else { 390 }.min(width - 24);
-        let pill_h = 26;
-        let pill_x = (width - pill_w) / 2;
-        let pill_y = 38; // below emulator titlebar
+        // --- 1. External Floating Status Pill (always OUTSIDE the game viewport!) ---
         draw_rounded_box(
             pixels,
             w,
@@ -371,16 +451,16 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
             pill_x,
             pill_y,
             pill_w,
-            pill_h,
+            BAR_H,
             12,
-            (11, 14, 20, 200),
-            (accent_rgb.0, accent_rgb.1, accent_rgb.2, 220),
+            (11, 14, 20, 225),
+            (accent_rgb.0, accent_rgb.1, accent_rgb.2, 230),
         );
         let mut pill_rc = RECT {
             left: pill_x,
             top: pill_y,
             right: pill_x + pill_w,
-            bottom: pill_y + pill_h,
+            bottom: pill_y + BAR_H,
         };
         SetTextColor(
             mem_dc,
@@ -400,14 +480,14 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
         fix_gdi_text_alpha(pixels, w, h, pill_rc);
 
         // --- 2. Keycap & Joystick Overlays (only in Joystick mode) ---
-        if st.mode == InputMode::Joystick {
-            // Leave ~32px for emulator window titlebar so coordinates align visually
-            let content_top = 32.0f32;
-            let content_h = (height as f32 - content_top).max(100.0);
-            let content_w = width as f32;
+        if draw_keycaps {
+            let content_left = game_offset_x as f32;
+            let content_top = game_offset_y as f32 + 32.0;
+            let content_h = (win_h as f32 - 32.0).max(100.0);
+            let content_w = win_w as f32;
 
             // WASD Joystick ring
-            let jx = (st.profile.joystick.cx * content_w) as i32;
+            let jx = (content_left + st.profile.joystick.cx * content_w) as i32;
             let jy = (content_top + st.profile.joystick.cy * content_h) as i32;
             let jr = (st.profile.joystick.radius * content_w).clamp(24.0, 96.0) as i32;
             draw_circle_ring(
@@ -433,7 +513,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
 
             // Mouse-Look reticle
             if st.profile.mouse_look.enabled {
-                let mx = (st.profile.mouse_look.cx * content_w) as i32;
+                let mx = (content_left + st.profile.mouse_look.cx * content_w) as i32;
                 let my = (content_top + st.profile.mouse_look.cy * content_h) as i32;
                 let col = if st.cursor_lock {
                     (245u8, 158u8, 11u8)
@@ -455,7 +535,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
             // Hotkey badges
             let _ = SelectObject(mem_dc, font_xs.into());
             for tap in &st.profile.taps {
-                let tx = (tap.x * content_w) as i32;
+                let tx = (content_left + tap.x * content_w) as i32;
                 let ty = (content_top + tap.y * content_h) as i32;
                 let key_lbl = vk_to_name(tap.vk).unwrap_or_else(|| "?".into());
                 let bw = ((key_lbl.len() as i32) * 7 + 16).clamp(28, 60);
@@ -497,10 +577,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
             }
         }
 
-        let dst_pos = POINT {
-            x: st.target_rect.left,
-            y: st.target_rect.top,
-        };
+        let dst_pos = POINT { x: dst_x, y: dst_y };
         let src_pos = POINT { x: 0, y: 0 };
         let size = SIZE {
             cx: width,
