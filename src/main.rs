@@ -976,6 +976,32 @@ mod tests {
     }
 
     #[test]
+    fn quickboot_snapshot_health_check_detects_dirty_and_empty_gpu_snapshots() {
+        let base = std::env::temp_dir().join(format!("valkyr_snap_test_{}", std::process::id()));
+        let snap = base.join("snapshots").join("default_boot");
+        let _ = std::fs::remove_dir_all(&base);
+        // No snapshot dir yet -> not corrupt
+        assert!(!android::is_quickboot_snapshot_corrupt(&base));
+
+        // Healthy snapshot: non-empty snapshot.pb + >64B textures.bin + no ram.img.dirty
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("snapshot.pb"), [1u8; 512]).unwrap();
+        std::fs::write(snap.join("textures.bin"), [2u8; 4096]).unwrap();
+        assert!(!android::is_quickboot_snapshot_corrupt(&base));
+
+        // Empty/black GPU textures.bin (16 bytes) -> corrupt!
+        std::fs::write(snap.join("textures.bin"), [0u8; 16]).unwrap();
+        assert!(android::is_quickboot_snapshot_corrupt(&base));
+
+        // Restore textures.bin, add ram.img.dirty -> corrupt!
+        std::fs::write(snap.join("textures.bin"), [2u8; 4096]).unwrap();
+        std::fs::write(snap.join("ram.img.dirty"), [1u8]).unwrap();
+        assert!(android::is_quickboot_snapshot_corrupt(&base));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn whpx_hardware_executes_64bit_guest_with_winhvemulation_and_xapic() {
         if !whpx::is_whpx_present().unwrap_or(false) {
             return;

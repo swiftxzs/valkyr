@@ -1140,8 +1140,8 @@ impl ValkyrLauncher {
             let slot = inst.slot;
             let api = inst.api_level;
             self.log(format!("Stopping Instance #{slot} (emulator-{port})..."));
-            // Graceful shutdown off the UI thread: send `adb emu kill` and wait up to 6s so
-            // Quick-Boot snapshots flush cleanly without corruption; fallback to process-tree kill.
+            // Graceful shutdown off the UI thread: send `adb emu kill` and wait up to 15s so
+            // 4–8 GB Quick-Boot snapshots flush cleanly without corruption; fallback to process-tree kill.
             std::thread::spawn(move || {
                 if let Some(adb_exe) = adb::find_adb() {
                     let serial = format!("emulator-{port}");
@@ -1150,7 +1150,7 @@ impl ValkyrLauncher {
                         .args(["-s", &serial, "emu", "kill"])
                         .output();
                 }
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
                 let mut exited = false;
                 while std::time::Instant::now() < deadline {
                     if matches!(inst.child.try_wait(), Ok(Some(_))) {
@@ -1759,7 +1759,7 @@ impl eframe::App for ValkyrLauncher {
                     .args(["-s", &serial, "emu", "kill"])
                     .output();
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut exited = false;
             while std::time::Instant::now() < deadline {
                 if matches!(inst.child.try_wait(), Ok(Some(_))) {

@@ -302,13 +302,25 @@ pub fn build_gfxstream_avd_command(
         ImageFlavor::PlayStore => "Google Play",
     };
 
-    // Detect if display geometry (resolution or orientation) changed since the last launch
-    // of this AVD; if so, skip loading the stale Quick-Boot snapshot once so the new geometry
-    // takes effect cleanly and gets saved into the refreshed snapshot.
-    let geom_marker = avd_dir.join(".valkyr_display_geom");
-    let prev_geom = fs::read_to_string(&geom_marker).ok();
-    let geom_changed = prev_geom.as_deref().map(str::trim) != Some(skin_spec.as_str());
-    let _ = fs::write(&geom_marker, &skin_spec);
+    let dp = opts.device_profile;
+
+    // Detect if VM hardware configuration (resolution, orientation, vCPUs, RAM, FPS, or spoofed
+    // phone profile) changed since the last launch of this AVD, or if the saved Quick-Boot
+    // snapshot is dirty/corrupted (e.g., force-killed mid-save or empty GPU `textures.bin`).
+    // In either case, clear only `snapshots/default_boot` (preserving `userdata-qemu.img`, apps,
+    // and Play Store logins) and cold-boot once so a healthy matching snapshot is saved.
+    let vm_sig = format!(
+        "{skin_spec}|{}|{}|{}|{}",
+        opts.cpus,
+        opts.ram_mb,
+        opts.fps.clamp(30, 240),
+        dp.slug()
+    );
+    let sig_marker = avd_dir.join(".valkyr_vm_sig");
+    let prev_sig = fs::read_to_string(&sig_marker).ok();
+    let vm_sig_changed = prev_sig.as_deref().map(str::trim) != Some(vm_sig.as_str());
+    let _ = fs::write(&sig_marker, &vm_sig);
+    let snapshot_corrupt = !opts.cold_boot && is_quickboot_snapshot_corrupt(&avd_dir);
 
     let ini_path = avd_home.join(format!("{avd_name}.ini"));
     let ini_body = format!(
@@ -322,7 +334,6 @@ pub fn build_gfxstream_avd_command(
     fs::write(&ini_path, ini_body)
         .map_err(|e| format!("Failed to write {}: {e}", ini_path.display()))?;
 
-    let dp = opts.device_profile;
     let cfg_path = avd_dir.join("config.ini");
     // Strip unused emulated phone peripherals (cameras, mic, GPS, environmental sensors)
     // and double ART/Dalvik heap to 1024 MB to eliminate micro-stutters in Unity/ARM64 games!
@@ -436,14 +447,43 @@ pub fn build_gfxstream_avd_command(
         ]);
     if opts.cold_boot {
         cmd.args(["-no-snapshot-load", "-no-snapshot-save"]);
-    } else if magisk_force_cold || geom_changed {
-        // Cold-boot once to load the updated ramdisk.img or display geometry, then save a fresh Quick-Boot snapshot!
+    } else if magisk_force_cold || vm_sig_changed || snapshot_corrupt {
+        // Remove stale/corrupt `default_boot` snapshot (never touches userdata/apps) and cold-boot
+        // once so the emulator boots cleanly and saves a fresh, matching Quick-Boot snapshot.
+        let _ = fs::remove_dir_all(avd_dir.join("snapshots").join("default_boot"));
         cmd.arg("-no-snapshot-load");
     }
     if opts.headless {
         cmd.args(["-no-window", "-no-audio"]);
     }
     Ok((cmd, console_port))
+}
+
+/// Detect a corrupted or incomplete Quick-Boot `default_boot` snapshot that would hang on a black
+/// screen on restore:
+/// - `ram.img.dirty` left behind by a crash or force-kill during load/save
+/// - missing or empty `snapshot.pb`
+/// - `textures.bin` <= 64 bytes (empty GPU texture table saved from an uninitialized/black session)
+pub fn is_quickboot_snapshot_corrupt(avd_dir: &Path) -> bool {
+    let snap_dir = avd_dir.join("snapshots").join("default_boot");
+    if !snap_dir.is_dir() {
+        return false;
+    }
+    if snap_dir.join("ram.img.dirty").exists() {
+        return true;
+    }
+    let pb_len = fs::metadata(snap_dir.join("snapshot.pb"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if pb_len == 0 {
+        return true;
+    }
+    if let Ok(tex_meta) = fs::metadata(snap_dir.join("textures.bin"))
+        && tex_meta.len() <= 64
+    {
+        return true;
+    }
+    false
 }
 
 fn ensure_junction(link: &Path, target: &Path) -> Result<(), String> {
