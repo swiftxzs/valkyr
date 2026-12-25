@@ -1153,7 +1153,7 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
     while !stop.load(Ordering::Acquire) {
         if branded_hwnd == 0
             && let Some(hwnd) = crate::taskbar::find_emulator_hwnd(console_port)
-            && crate::taskbar::apply_to_window(hwnd)
+            && crate::taskbar::apply_to_window(hwnd, true)
         {
             branded_hwnd = hwnd.0 as isize;
         }
@@ -1223,7 +1223,7 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             && let Some(hwnd) = crate::taskbar::find_emulator_hwnd(console_port)
         {
             let raw = hwnd.0 as isize;
-            if raw != branded_hwnd && crate::taskbar::apply_to_window(hwnd) {
+            if raw != branded_hwnd && crate::taskbar::apply_to_window(hwnd, true) {
                 branded_hwnd = raw;
             }
         }

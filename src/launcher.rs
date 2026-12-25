@@ -1839,7 +1839,7 @@ impl eframe::App for ValkyrLauncher {
             && let Some(hwnd) = find_launcher_hwnd()
         {
             apply_dark_titlebar(hwnd);
-            crate::taskbar::apply_to_window(hwnd);
+            crate::taskbar::apply_to_window(hwnd, false);
             self.dark_chrome_applied = true;
         }
 

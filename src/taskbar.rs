@@ -8,9 +8,9 @@ use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::{
-    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0, PropVariantClear,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemAlloc};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
@@ -49,22 +49,32 @@ fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Allocate a COM-owned `VT_LPWSTR` `PROPVARIANT` via `CoTaskMemAlloc`, pass it to
+/// `IPropertyStore::SetValue`, and release it cleanly via `PropVariantClear`.
 unsafe fn set_prop_string(store: &IPropertyStore, key: &PROPERTYKEY, val: &str) {
-    let mut wide = wide_z(val);
-    let pv = PROPVARIANT {
-        Anonymous: PROPVARIANT_0 {
-            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
-                vt: VT_LPWSTR,
-                wReserved1: 0,
-                wReserved2: 0,
-                wReserved3: 0,
-                Anonymous: PROPVARIANT_0_0_0 {
-                    pwszVal: PWSTR(wide.as_mut_ptr()),
-                },
-            }),
-        },
+    let wide = wide_z(val);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    let mem = unsafe { CoTaskMemAlloc(byte_len) } as *mut u16;
+    if mem.is_null() {
+        return;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), mem, wide.len());
+    }
+    let mut pv = PROPVARIANT::default();
+    pv.Anonymous = PROPVARIANT_0 {
+        Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+            vt: VT_LPWSTR,
+            wReserved1: 0,
+            wReserved2: 0,
+            wReserved3: 0,
+            Anonymous: PROPVARIANT_0_0_0 {
+                pwszVal: PWSTR(mem),
+            },
+        }),
     };
     let _ = unsafe { store.SetValue(key, &pv) };
+    let _ = unsafe { PropVariantClear(&mut pv) };
 }
 
 /// Set `swiftxzs.Valkyr` as the explicit process AppUserModelID at startup (must be called
@@ -104,8 +114,10 @@ fn load_app_icons() -> (isize, isize) {
 }
 
 /// Bind a top-level window (either Valkyr Launcher or a child Android Emulator HWND) to
-/// Valkyr's unified `AppUserModelID` and window icon so Windows groups them under one taskbar icon.
-pub fn apply_to_window(hwnd: HWND) -> bool {
+/// Valkyr's unified `AppUserModelID` so Windows groups them under one single taskbar icon.
+/// Set `override_icon = true` for child emulator windows so their caption/Alt-Tab icon also
+/// displays Valkyr's crest (leave `false` for `valkyr.exe`'s own `winit` window).
+pub fn apply_to_window(hwnd: HWND, override_icon: bool) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
@@ -127,29 +139,30 @@ pub fn apply_to_window(hwnd: HWND) -> bool {
 
         let committed = store.Commit().is_ok();
 
-        // Also update the window's live caption/Alt-Tab icon to Valkyr's crest.
-        let (big, small) = load_app_icons();
-        if big != 0 {
-            let _ = SendMessageTimeoutW(
-                hwnd,
-                WM_SETICON,
-                WPARAM(ICON_BIG as usize),
-                LPARAM(big),
-                SMTO_ABORTIFHUNG,
-                200,
-                None,
-            );
-        }
-        if small != 0 {
-            let _ = SendMessageTimeoutW(
-                hwnd,
-                WM_SETICON,
-                WPARAM(ICON_SMALL as usize),
-                LPARAM(small),
-                SMTO_ABORTIFHUNG,
-                200,
-                None,
-            );
+        if override_icon {
+            let (big, small) = load_app_icons();
+            if big != 0 {
+                let _ = SendMessageTimeoutW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_BIG as usize),
+                    LPARAM(big),
+                    SMTO_ABORTIFHUNG,
+                    200,
+                    None,
+                );
+            }
+            if small != 0 {
+                let _ = SendMessageTimeoutW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_SMALL as usize),
+                    LPARAM(small),
+                    SMTO_ABORTIFHUNG,
+                    200,
+                    None,
+                );
+            }
         }
         committed
     }
