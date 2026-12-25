@@ -1,0 +1,220 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400" role="img" aria-labelledby="title desc">
+  <title id="title">Valkyr · Pure-Rust Windows Android Gaming Emulator</title>
+  <desc id="desc">Technical schematic showcase of Valkyr: WHPX + RTX Vulkan 1.4 120 FPS Android 12L–16 engine, interactive 10-finger WASD + mouse-look keymapper, and built-in pure-Rust VirtIO-PCI SMP VMM.</desc>
+  <defs>
+    <radialGradient id="emGlow" cx="22%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#10b981" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#0b0d11" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cyGlow" cx="78%" cy="52%" r="45%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0b0d11" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.85" fill="#232a36"/>
+    </pattern>
+    <linearGradient id="wingL" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="wingR" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <filter id="softShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <style>
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      fill: #f0f2f6;
+    }
+    .mono {
+      font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
+    }
+    .muted { fill: #8c96a8; }
+    .emerald { fill: #10b981; }
+    .cyan { fill: #38bdf8; }
+    .amber { fill: #f59e0b; }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+    @keyframes sweepBar {
+      0% { transform: translateX(-12px); opacity: 0.2; }
+      50% { opacity: 0.9; }
+      100% { transform: translateX(12px); opacity: 0.2; }
+    }
+    .pulse { animation: pulseDot 2.4s ease-in-out infinite; }
+    .sweep { animation: sweepBar 3.2s ease-in-out infinite alternate; }
+  </style>
+
+  <!-- Canvas -->
+  <rect width="1200" height="400" rx="14" fill="#0b0d11"/>
+  <rect width="1200" height="400" rx="14" fill="url(#dotGrid)"/>
+  <rect width="1200" height="400" rx="14" fill="url(#emGlow)"/>
+  <rect width="1200" height="400" rx="14" fill="url(#cyGlow)"/>
+  <rect x="0.5" y="0.5" width="1199" height="399" rx="14" fill="none" stroke="#222836"/>
+
+  <!-- Column 1: WHPX + RTX Vulkan Gaming Engine -->
+  <g transform="translate(36, 32)">
+    <text x="0" y="14" class="mono emerald" font-size="11" letter-spacing="1.6">01 / WHPX + RTX VULKAN</text>
+    <rect x="0" y="30" width="352" height="270" rx="10" fill="#131720" stroke="#232a38" filter="url(#softShadow)"/>
+
+    <!-- Mini Studio Header -->
+    <g transform="translate(18, 48)">
+      <!-- Mini Valkyr Wing Crest -->
+      <rect x="0" y="0" width="32" height="32" rx="7" fill="#0e141c" stroke="#2b3547"/>
+      <path d="M6 8 L11 8 L16 20 L16 25 L9 12 Z" fill="url(#wingL)"/>
+      <path d="M26 8 L21 8 L16 20 L16 25 L23 12 Z" fill="url(#wingR)"/>
+      <polygon points="16,7 19,11 16,15 13,11" fill="#6ee7b7"/>
+      <text x="44" y="14" font-size="14" font-weight="700">Android 14 · Play Store + ARM64</text>
+      <circle cx="48" cy="27" r="3.2" fill="#10b981" class="pulse"/>
+      <text x="58" y="30" class="mono muted" font-size="10.5">6 vCPUs · 4 GB · 120 FPS · Quick-Boot</text>
+    </g>
+
+    <!-- Version Pills -->
+    <g transform="translate(18, 98)">
+      <rect x="0" y="0" width="52" height="24" rx="5" fill="#1a202c" stroke="#283142"/>
+      <text x="26" y="15.5" text-anchor="middle" font-size="10.5" class="muted">12L</text>
+      <rect x="58" y="0" width="46" height="24" rx="5" fill="#1a202c" stroke="#283142"/>
+      <text x="81" y="15.5" text-anchor="middle" font-size="10.5" class="muted">13</text>
+      <rect x="110" y="0" width="56" height="24" rx="5" fill="#113429" stroke="#10b981"/>
+      <text x="138" y="15.5" text-anchor="middle" font-size="10.5" font-weight="700" class="emerald">14</text>
+      <rect x="172" y="0" width="46" height="24" rx="5" fill="#1a202c" stroke="#283142"/>
+      <text x="195" y="15.5" text-anchor="middle" font-size="10.5" class="muted">15</text>
+      <rect x="224" y="0" width="46" height="24" rx="5" fill="#1a202c" stroke="#283142"/>
+      <text x="247" y="15.5" text-anchor="middle" font-size="10.5" class="muted">16</text>
+    </g>
+
+    <!-- Frame Pacing Bars -->
+    <g transform="translate(18, 144)">
+      <text x="0" y="0" class="mono muted" font-size="10">RTX VULKAN 1.4 GFXSTREAM · FRAME PACING</text>
+      <g transform="translate(0, 14)">
+        <rect x="0" y="24" width="12" height="36" rx="2" fill="#10b981" opacity="0.55"/>
+        <rect x="18" y="14" width="12" height="46" rx="2" fill="#10b981" opacity="0.7"/>
+        <rect x="36" y="10" width="12" height="50" rx="2" fill="#10b981" opacity="0.85"/>
+        <rect x="54" y="8" width="12" height="52" rx="2" fill="#10b981"/>
+        <rect x="72" y="11" width="12" height="49" rx="2" fill="#10b981" opacity="0.9"/>
+        <rect x="90" y="9" width="12" height="51" rx="2" fill="#10b981"/>
+        <rect x="108" y="12" width="12" height="48" rx="2" fill="#10b981" opacity="0.85"/>
+        <rect x="126" y="8" width="12" height="52" rx="2" fill="#34d399"/>
+        <rect x="144" y="10" width="12" height="50" rx="2" fill="#10b981"/>
+        <rect x="162" y="9" width="12" height="51" rx="2" fill="#10b981" opacity="0.9"/>
+        <rect x="180" y="8" width="12" height="52" rx="2" fill="#34d399"/>
+        <line x1="0" y1="8" x2="316" y2="8" stroke="#10b981" stroke-dasharray="4 4" opacity="0.45"/>
+        <text x="210" y="34" class="mono" font-size="22" font-weight="700" fill="#f0f2f6">120</text>
+        <text x="258" y="34" class="mono emerald" font-size="12" font-weight="700">FPS</text>
+        <text x="210" y="52" class="mono muted" font-size="10">libndk_translation</text>
+      </g>
+    </g>
+
+    <!-- Bottom Pill -->
+    <g transform="translate(18, 242)">
+      <rect x="0" y="0" width="144" height="36" rx="7" fill="#10b981"/>
+      <polygon points="18,12 28,18 18,24" fill="#07100c"/>
+      <text x="38" y="22.5" font-size="12.5" font-weight="700" fill="#07100c">Launch Android</text>
+      <rect x="154" y="0" width="162" height="36" rx="7" fill="#1a202c" stroke="#2d3648"/>
+      <text x="235" y="22.5" text-anchor="middle" font-size="11.5" fill="#cbd5e1">1-Click Gaming Debloat</text>
+    </g>
+  </g>
+
+  <!-- Column 2: Interactive 10-Finger Keymap Studio -->
+  <g transform="translate(424, 32)">
+    <text x="0" y="14" class="mono cyan" font-size="11" letter-spacing="1.6">02 / 125 HZ KEYMAP STUDIO</text>
+    <rect x="0" y="30" width="352" height="270" rx="10" fill="#131720" stroke="#232a38" filter="url(#softShadow)"/>
+
+    <!-- Touch Viewport Canvas -->
+    <g transform="translate(18, 48)">
+      <rect x="0" y="0" width="316" height="178" rx="8" fill="#0b0d11" stroke="#293245"/>
+      <!-- Precision Grid -->
+      <g stroke="#1b2130" stroke-width="1">
+        <line x1="79" y1="0" x2="79" y2="178"/>
+        <line x1="158" y1="0" x2="158" y2="178"/>
+        <line x1="237" y1="0" x2="237" y2="178"/>
+        <line x1="0" y1="59" x2="316" y2="59"/>
+        <line x1="0" y1="119" x2="316" y2="119"/>
+      </g>
+      <!-- WASD Virtual Joystick -->
+      <circle cx="68" cy="126" r="38" fill="#10b981" fill-opacity="0.14" stroke="#10b981" stroke-width="1.6"/>
+      <text x="68" y="130" text-anchor="middle" font-size="12" font-weight="700" class="emerald">WASD</text>
+
+      <!-- RMB Mouse-Look -->
+      <circle cx="204" cy="78" r="17" fill="#f59e0b" fill-opacity="0.16" stroke="#f59e0b" stroke-width="1.5" class="sweep"/>
+      <text x="204" y="54" text-anchor="middle" font-size="9.5" font-weight="700" class="amber">RMB Look</text>
+
+      <!-- Keycap Nodes -->
+      <g>
+        <rect x="258" y="22" width="36" height="20" rx="4" fill="#1a202c" stroke="#3c475d"/>
+        <text x="276" y="35.5" text-anchor="middle" class="mono" font-size="10">M</text>
+
+        <rect x="260" y="72" width="36" height="20" rx="4" fill="#1a202c" stroke="#3c475d"/>
+        <text x="278" y="85.5" text-anchor="middle" class="mono" font-size="10">Q</text>
+
+        <rect x="252" y="106" width="48" height="20" rx="4" fill="#113429" stroke="#10b981"/>
+        <text x="276" y="119.5" text-anchor="middle" class="mono emerald" font-size="9.5">SPACE</text>
+
+        <rect x="224" y="138" width="36" height="20" rx="4" fill="#1a202c" stroke="#3c475d"/>
+        <text x="242" y="151.5" text-anchor="middle" class="mono" font-size="10">R</text>
+
+        <rect x="268" y="138" width="36" height="20" rx="4" fill="#1a202c" stroke="#3c475d"/>
+        <text x="286" y="151.5" text-anchor="middle" class="mono" font-size="10">C</text>
+      </g>
+    </g>
+
+    <!-- Keymap Badges -->
+    <g transform="translate(18, 244)">
+      <rect x="0" y="0" width="32" height="22" rx="4" fill="#1a202c" stroke="#323c50"/>
+      <text x="16" y="14.5" text-anchor="middle" class="mono" font-size="10">F8</text>
+      <text x="40" y="14.5" font-size="11" class="muted">Pause</text>
+
+      <rect x="92" y="0" width="32" height="22" rx="4" fill="#1a202c" stroke="#323c50"/>
+      <text x="108" y="14.5" text-anchor="middle" class="mono" font-size="10">F9</text>
+      <text x="132" y="14.5" font-size="11" class="muted">Hot-Reload</text>
+
+      <text x="316" y="14.5" text-anchor="end" class="mono emerald" font-size="10.5">10-finger · non-root</text>
+    </g>
+  </g>
+
+  <!-- Column 3: Pure-Rust WHPX VMM Architecture -->
+  <g transform="translate(812, 32)">
+    <text x="0" y="14" class="mono amber" font-size="11" letter-spacing="1.6">03 / PURE-RUST WHPX VMM</text>
+    <rect x="0" y="30" width="352" height="270" rx="10" fill="#131720" stroke="#232a38" filter="url(#softShadow)"/>
+
+    <g transform="translate(18, 52)">
+      <!-- Layer Stack -->
+      <rect x="0" y="0" width="316" height="44" rx="7" fill="#18202c" stroke="#2c374b"/>
+      <text x="14" y="19" font-size="12" font-weight="700">Android GKI x86_64 Guest</text>
+      <text x="14" y="34" class="mono muted" font-size="10">4-vCPU SMP · ACPI 2.0+ · IOAPIC · ADB vsock:5555</text>
+
+      <line x1="158" y1="44" x2="158" y2="62" stroke="#10b981" stroke-width="1.5"/>
+
+      <rect x="0" y="62" width="316" height="58" rx="7" fill="#102923" stroke="#1c614c"/>
+      <text x="14" y="82" font-size="12" font-weight="700" class="emerald">VirtIO-PCI Modern Bus (8 Devices)</text>
+      <text x="14" y="98" class="mono" font-size="10" fill="#cbd5e1">virtio-gpu · virtio-blk · virtio-vsock · virtio-input</text>
+      <text x="14" y="112" class="mono muted" font-size="9.5">Scatter-gather vrings · EOI INTx re-assertion</text>
+
+      <line x1="158" y1="120" x2="158" y2="138" stroke="#38bdf8" stroke-width="1.5"/>
+
+      <rect x="0" y="138" width="316" height="48" rx="7" fill="#141e2e" stroke="#294366"/>
+      <text x="14" y="158" font-size="12" font-weight="700" class="cyan">WinHvPlatform.dll + DXGI Flip-Model</text>
+      <text x="14" y="174" class="mono muted" font-size="10">In-kernel XApic · Zero kernel drivers · ~4 MB exe</text>
+
+      <!-- Benchmark Metric Strip -->
+      <g transform="translate(0, 202)">
+        <text x="0" y="14" class="mono muted" font-size="10">WHPX HEADLESS BENCHMARK</text>
+        <text x="316" y="14" text-anchor="end" class="mono emerald" font-size="12" font-weight="700">1,690 guest FPS (71 ms)</text>
+      </g>
+    </g>
+  </g>
+
+  <!-- Footer Identity Bar -->
+  <g transform="translate(36, 336)">
+    <text x="0" y="20" font-size="16" font-weight="700">Valkyr</text>
+    <text x="64" y="20" font-size="13" class="muted">Native Rust Android Gaming Emulator · Zero Electron · Zero Telemetry</text>
+    <text x="1128" y="20" text-anchor="end" class="mono muted" font-size="11.5">Rust · egui · WHPX · Vulkan 1.4</text>
+  </g>
+</svg>

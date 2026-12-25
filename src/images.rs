@@ -1,0 +1,775 @@
+//! Official AOSP `x86_64` Android 14 (API 34) & Android 15 (API 35) system image
+//! catalog, WinHTTP downloader (zero extra crates), and local image extractor.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use windows::Win32::Networking::WinHttp::{
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest,
+};
+use windows_core::PCWSTR;
+
+const REPO_HOST: &str = "dl.google.com";
+const AOSP_BASE_PATH: &str = "/android/repository/sys-img/android/";
+const AOSP_MANIFEST_PATH: &str = "/android/repository/sys-img/android/sys-img2-3.xml";
+const PLAYSTORE_BASE_PATH: &str = "/android/repository/sys-img/google_apis_playstore/";
+const PLAYSTORE_MANIFEST_PATH: &str =
+    "/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml";
+const TOOLS_BASE_PATH: &str = "/android/repository/";
+const TOOLS_MANIFEST_PATH: &str = "/android/repository/repository2-3.xml";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFlavor {
+    Aosp,
+    PlayStore,
+}
+
+impl ImageFlavor {
+    pub fn repo_base_path(self) -> &'static str {
+        match self {
+            Self::Aosp => AOSP_BASE_PATH,
+            Self::PlayStore => PLAYSTORE_BASE_PATH,
+        }
+    }
+
+    pub fn manifest_path(self) -> &'static str {
+        match self {
+            Self::Aosp => AOSP_MANIFEST_PATH,
+            Self::PlayStore => PLAYSTORE_MANIFEST_PATH,
+        }
+    }
+
+    pub fn dir_slug(self) -> &'static str {
+        match self {
+            Self::Aosp => "x86_64",
+            Self::PlayStore => "playstore-x86_64",
+        }
+    }
+
+    pub fn sdk_tag(self) -> &'static str {
+        match self {
+            Self::Aosp => "default",
+            Self::PlayStore => "google_apis_playstore",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aosp => "AOSP",
+            Self::PlayStore => "Google Play + ARM64",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AndroidImageEntry {
+    pub api_level: u32,
+    pub flavor: ImageFlavor,
+    pub display_name: String,
+    pub abi: String,
+    pub size_bytes: u64,
+    pub zip_filename: String,
+    pub sha1: String,
+}
+
+impl AndroidImageEntry {
+    pub fn download_url(&self) -> String {
+        format!(
+            "https://{REPO_HOST}{}{}",
+            self.flavor.repo_base_path(),
+            self.zip_filename
+        )
+    }
+
+    pub fn size_mib(&self) -> f64 {
+        self.size_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+pub struct InstalledAndroidImage {
+    pub dir: PathBuf,
+    pub kernel: PathBuf,
+    pub ramdisk: Option<PathBuf>,
+    pub system_img: PathBuf,
+    pub vendor_img: Option<PathBuf>,
+    #[allow(dead_code)]
+    pub userdata_img: Option<PathBuf>,
+    pub encryptionkey_img: Option<PathBuf>,
+    pub verified_boot_params: Vec<String>,
+}
+
+impl InstalledAndroidImage {
+    /// Ensure a writable copy of a disk image (e.g. `userdata-rw.img`, `metadata-rw.img`)
+    /// exists in the image directory so Android can mount/format `/data` and `/metadata`
+    /// without mutating the extracted AOSP originals.
+    pub fn ensure_writable_disk(&self, src: Option<&Path>, dst_name: &str, min_bytes: u64) -> Result<PathBuf, String> {
+        let dst = self.dir.join(dst_name);
+        if !dst.is_file() {
+            if let Some(s) = src
+                && s.is_file()
+            {
+                fs::copy(s, &dst).map_err(|e| format!("Failed to copy {} -> {}: {e}", s.display(), dst.display()))?;
+            } else {
+                File::create(&dst)
+                    .map_err(|e| format!("Failed to create {}: {e}", dst.display()))?;
+            }
+            let cur_len = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+            if cur_len < min_bytes {
+                let f = fs::OpenOptions::new()
+                    .write(true)
+                    .open(&dst)
+                    .map_err(|e| format!("Failed to resize {}: {e}", dst.display()))?;
+                f.set_len(min_bytes)
+                    .map_err(|e| format!("Failed to set_len on {}: {e}", dst.display()))?;
+            }
+        }
+        Ok(dst)
+    }
+
+    /// Ensure a formatted ext4 `userdata-rw.img` (1 GiB, `encrypt,verity,quota`) exists
+    /// so Android 14's `fstab.ranchu` mounts `/dev/block/vdc` -> `/data` cleanly.
+    pub fn ensure_formatted_userdata(&self) -> Result<PathBuf, String> {
+        let dst = self.dir.join("userdata-rw.img");
+        let needs_format = if dst.is_file() {
+            // Check ext4 superblock magic 0xEF53 at byte offset 1024 + 56 = 1080.
+            let mut magic = [0u8; 2];
+            fs::File::open(&dst)
+                .and_then(|mut f| {
+                    use std::io::{Read, Seek, SeekFrom};
+                    f.seek(SeekFrom::Start(1080))?;
+                    f.read_exact(&mut magic)
+                })
+                .map(|_| magic != [0x53, 0xEF])
+                .unwrap_or(true)
+        } else {
+            true
+        };
+
+        if needs_format {
+            let f = File::create(&dst)
+                .map_err(|e| format!("Failed to create {}: {e}", dst.display()))?;
+            f.set_len(1024 * 1024 * 1024)
+                .map_err(|e| format!("Failed to size userdata-rw.img: {e}"))?;
+            drop(f);
+
+            // Convert Windows path to WSL path (`/mnt/c/...`) and format ext4 if WSL is available.
+            let win_str = dst.to_string_lossy();
+            if let Some(rest) = win_str
+                .strip_prefix("C:\\")
+                .or_else(|| win_str.strip_prefix("c:\\"))
+            {
+                let wsl_path = format!("/mnt/c/{}", rest.replace('\\', "/"));
+                let _ = Command::new("wsl.exe")
+                    .args([
+                        "-e",
+                        "/usr/sbin/mkfs.ext4",
+                        "-F",
+                        "-q",
+                        "-b",
+                        "4096",
+                        "-O",
+                        "encrypt,verity,quota",
+                        &wsl_path,
+                    ])
+                    .status();
+            }
+        }
+        Ok(dst)
+    }
+}
+
+pub fn images_root_dir() -> PathBuf {
+    droidvm_data_dir().join("images")
+}
+
+pub fn droidvm_data_dir() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        let valkyr = base.join("Valkyr");
+        if valkyr.exists() {
+            return valkyr;
+        }
+        let legacy = base.join("DroidVM");
+        if legacy.exists() {
+            return legacy;
+        }
+        valkyr
+    } else {
+        PathBuf::from("valkyr-data")
+    }
+}
+
+pub fn gpu_runtime_dir() -> PathBuf {
+    droidvm_data_dir().join("gpu-runtime")
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuRuntimePackage {
+    pub version: String,
+    pub size_bytes: u64,
+    pub zip_filename: String,
+}
+
+impl GpuRuntimePackage {
+    pub fn size_mib(&self) -> f64 {
+        self.size_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+/// Fetch Google's official stable Windows x64 WHPX + Vulkan/ANGLE `gfxstream` GPU runtime.
+pub fn fetch_stable_gpu_runtime() -> Result<GpuRuntimePackage, String> {
+    let xml = winhttp_get_string(REPO_HOST, TOOLS_MANIFEST_PATH)?;
+    parse_gpu_runtime_manifest(&xml)
+        .ok_or_else(|| "Could not find stable Windows x64 emulator/gfxstream runtime in repository2-3.xml".into())
+}
+
+pub fn parse_gpu_runtime_manifest(xml: &str) -> Option<GpuRuntimePackage> {
+    let mut best_stable: Option<GpuRuntimePackage> = None;
+    let mut best_any: Option<GpuRuntimePackage> = None;
+    let mut cursor = xml;
+
+    while let Some(start) = cursor.find("<remotePackage ") {
+        let rest = &cursor[start..];
+        let Some(end) = rest.find("</remotePackage>") else {
+            break;
+        };
+        let block = &rest[..end];
+        cursor = &rest[end + "</remotePackage>".len()..];
+
+        if !block.starts_with("<remotePackage path=\"emulator\"") {
+            continue;
+        }
+        let is_stable = block.contains("channelRef ref=\"channel-0\"");
+        let maj = extract_tag(block, "major").unwrap_or_default();
+        let min = extract_tag(block, "minor").unwrap_or_default();
+        let mic = extract_tag(block, "micro").unwrap_or_default();
+        let version = format!("{maj}.{min}.{mic}");
+
+        // Scan <archive> entries inside this remotePackage for Windows x64.
+        let mut a_cur = block;
+        while let Some(a_start) = a_cur.find("<archive>") {
+            let a_rest = &a_cur[a_start..];
+            let Some(a_end) = a_rest.find("</archive>") else {
+                break;
+            };
+            let ab = &a_rest[..a_end];
+            a_cur = &a_rest[a_end + "</archive>".len()..];
+
+            let host_os = extract_tag(ab, "host-os").unwrap_or_default();
+            let host_arch = extract_tag(ab, "host-arch").unwrap_or_default();
+            let Some(url) = extract_tag(ab, "url") else {
+                continue;
+            };
+            if host_os != "windows" || (!host_arch.is_empty() && host_arch != "x64") {
+                continue;
+            }
+            if !url.contains("x64") || !url.ends_with(".zip") {
+                continue;
+            }
+            let size_bytes = extract_tag(ab, "size")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let pkg = GpuRuntimePackage {
+                version: version.clone(),
+                size_bytes,
+                zip_filename: url,
+            };
+            if is_stable && best_stable.as_ref().is_none_or(|b| pkg.size_bytes > b.size_bytes) {
+                best_stable = Some(pkg.clone());
+            }
+            if best_any.as_ref().is_none_or(|b| pkg.size_bytes > b.size_bytes) {
+                best_any = Some(pkg);
+            }
+        }
+    }
+    best_stable.or(best_any)
+}
+
+/// Download & extract Google's official Windows x64 WHPX + `gfxstream` / Vulkan 3D runtime
+/// with progress reporting for the GUI launcher.
+pub fn install_gpu_runtime_with_progress<F: FnMut(u64, u64, &str)>(
+    mut on_progress: F,
+) -> Result<PathBuf, String> {
+    if let Some(existing) = find_installed_gpu_runtime() {
+        return Ok(existing);
+    }
+    on_progress(0, 1, "Fetching GPU runtime manifest...");
+    let pkg = fetch_stable_gpu_runtime()?;
+    let dest_dir = gpu_runtime_dir();
+    fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dest_dir.display()))?;
+    let zip_path = dest_dir.join(&pkg.zip_filename);
+
+    println!(
+        "Downloading official WHPX + gfxstream Vulkan/ANGLE 3D runtime v{} ({:.1} MiB)\n  URL : https://{REPO_HOST}{TOOLS_BASE_PATH}{}\n  Dest: {}",
+        pkg.version,
+        pkg.size_mib(),
+        pkg.zip_filename,
+        zip_path.display()
+    );
+    let url_path = format!("{TOOLS_BASE_PATH}{}", pkg.zip_filename);
+    winhttp_download_file_cb(REPO_HOST, &url_path, &zip_path, pkg.size_bytes, |done, total| {
+        on_progress(done, total, "Downloading GPU 3D runtime...");
+    })?;
+
+    on_progress(pkg.size_bytes, pkg.size_bytes.max(1), "Extracting GPU 3D runtime...");
+    println!("Extracting GPU 3D runtime...");
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Expand-Archive -LiteralPath $env:DROIDVM_ZIP -DestinationPath $env:DROIDVM_DST -Force",
+        ])
+        .env("DROIDVM_ZIP", &zip_path)
+        .env("DROIDVM_DST", &dest_dir)
+        .status()
+        .map_err(|e| format!("Failed to extract GPU runtime archive: {e}"))?;
+    if !status.success() {
+        return Err(format!("Expand-Archive exited with {status}"));
+    }
+    let _ = fs::remove_file(&zip_path);
+    on_progress(pkg.size_bytes, pkg.size_bytes.max(1), "Done");
+
+    find_installed_gpu_runtime().ok_or_else(|| {
+        format!(
+            "Extracted GPU runtime into {} but could not locate emulator.exe",
+            dest_dir.display()
+        )
+    })
+}
+
+pub fn install_gpu_runtime() -> Result<PathBuf, String> {
+    install_gpu_runtime_with_progress(|_, _, _| {})
+}
+
+pub fn find_installed_gpu_runtime() -> Option<PathBuf> {
+    let base = gpu_runtime_dir();
+    [
+        base.join("emulator").join("emulator.exe"),
+        base.join("emulator.exe"),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_file())
+}
+
+/// Fetch and parse Google's official public `x86_64` system image manifest
+/// for Android 14–16 (either plain AOSP or Google Play Store + ARM64 `libndk_translation`).
+pub fn fetch_catalog(flavor: ImageFlavor) -> Result<Vec<AndroidImageEntry>, String> {
+    let xml = winhttp_get_string(REPO_HOST, flavor.manifest_path())?;
+    Ok(parse_manifest(&xml, flavor))
+}
+
+/// Backward-compatible AOSP manifest parser helper.
+#[cfg(test)]
+pub fn parse_aosp_manifest(xml: &str) -> Vec<AndroidImageEntry> {
+    parse_manifest(xml, ImageFlavor::Aosp)
+}
+
+/// Parse `sys-img2-3.xml` remotePackage blocks for standard 4 KB `x86_64` Android 12–16 images
+/// (API 31–36), selecting the Windows-compatible archive when OS-specific archives exist.
+pub fn parse_manifest(xml: &str, flavor: ImageFlavor) -> Vec<AndroidImageEntry> {
+    let mut results: Vec<AndroidImageEntry> = Vec::new();
+    let mut cursor = xml;
+    while let Some(start) = cursor.find("<remotePackage ") {
+        let rest = &cursor[start..];
+        let Some(end) = rest.find("</remotePackage>") else {
+            break;
+        };
+        let block = &rest[..end];
+        cursor = &rest[end + "</remotePackage>".len()..];
+
+        // Skip extension-level add-ons (e.g. path="system-images;android-33-ext4;...") in favor of base images.
+        let header = block.split('>').next().unwrap_or("");
+        if header.contains("-ext") {
+            continue;
+        }
+        let abi = extract_tag(block, "abi").unwrap_or_default();
+        if abi != "x86_64" {
+            continue;
+        }
+        let api_str = extract_tag(block, "api-level").unwrap_or_default();
+        let Ok(api_level) = api_str.parse::<u32>() else {
+            continue;
+        };
+        if !(31..=36).contains(&api_level) {
+            continue;
+        }
+
+        // Pick the Windows archive (or OS-agnostic archive with no <host-os> tag).
+        let Some((zip_filename, size_bytes, sha1)) = select_windows_archive(block) else {
+            continue;
+        };
+        if !zip_filename.ends_with(".zip") || zip_filename.contains("ps16k") {
+            continue;
+        }
+        let display_name = extract_tag(block, "display-name")
+            .unwrap_or_else(|| format!("Android API {api_level} x86_64"));
+
+        // Keep one entry per API level (preferring newer revision if duplicated).
+        if let Some(existing) = results.iter_mut().find(|e| e.api_level == api_level) {
+            *existing = AndroidImageEntry {
+                api_level,
+                flavor,
+                display_name,
+                abi,
+                size_bytes,
+                zip_filename,
+                sha1,
+            };
+        } else {
+            results.push(AndroidImageEntry {
+                api_level,
+                flavor,
+                display_name,
+                abi,
+                size_bytes,
+                zip_filename,
+                sha1,
+            });
+        }
+    }
+    results.sort_by_key(|e| e.api_level);
+    results
+}
+
+fn select_windows_archive(block: &str) -> Option<(String, u64, String)> {
+    let mut fallback: Option<(String, u64, String)> = None;
+    let mut cur = block;
+    while let Some(a_start) = cur.find("<archive>") {
+        let a_rest = &cur[a_start..];
+        let Some(a_end) = a_rest.find("</archive>") else {
+            break;
+        };
+        let ab = &a_rest[..a_end];
+        cur = &a_rest[a_end + "</archive>".len()..];
+
+        let Some(url) = extract_tag(ab, "url") else {
+            continue;
+        };
+        let size = extract_tag(ab, "size")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let sha1 = extract_tag(ab, "checksum").unwrap_or_default();
+        let host_os = extract_tag(ab, "host-os");
+
+        match host_os.as_deref() {
+            Some("windows") => return Some((url, size, sha1)),
+            None => {
+                if fallback.is_none() {
+                    fallback = Some((url, size, sha1));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    if fallback.is_some() {
+        return fallback;
+    }
+    // Compatibility fallback for minimal unit-test XML without <archive> wrappers.
+    let url = extract_tag(block, "url")?;
+    let size = extract_tag(block, "size")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let sha1 = extract_tag(block, "checksum").unwrap_or_default();
+    Some((url, size, sha1))
+}
+
+fn extract_tag(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let idx = block.find(&open)?;
+    let after_open = &block[idx + open.len()..];
+    let gt = after_open.find('>')?;
+    let body = &after_open[gt + 1..];
+    let close = format!("</{tag}>");
+    let end = body.find(&close)?;
+    Some(body[..end].trim().to_string())
+}
+
+/// Download and unpack an official `x86_64` image for `api_level` (34–36) and `flavor`,
+/// reporting `(downloaded_bytes, total_bytes, phase)` to `on_progress`.
+pub fn download_and_extract_with_progress<F: FnMut(u64, u64, &str)>(
+    api_level: u32,
+    flavor: ImageFlavor,
+    mut on_progress: F,
+) -> Result<InstalledAndroidImage, String> {
+    on_progress(0, 1, "Fetching Google catalog...");
+    let catalog = fetch_catalog(flavor)?;
+    let entry = catalog
+        .into_iter()
+        .find(|e| e.api_level == api_level)
+        .ok_or_else(|| {
+            format!(
+                "No official {} x86_64 image found for API {api_level} (try 34, 35, or 36)",
+                flavor.label()
+            )
+        })?;
+
+    let dest_dir = images_root_dir().join(format!("android-{api_level}-{}", flavor.dir_slug()));
+    fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dest_dir.display()))?;
+    let zip_path = dest_dir.join(&entry.zip_filename);
+
+    println!(
+        "Downloading {} [{}] ({:.1} MiB)\n  URL : {}\n  Dest: {}",
+        entry.display_name,
+        flavor.label(),
+        entry.size_mib(),
+        entry.download_url(),
+        zip_path.display()
+    );
+    let url_path = format!("{}{}", flavor.repo_base_path(), entry.zip_filename);
+    winhttp_download_file_cb(REPO_HOST, &url_path, &zip_path, entry.size_bytes, |done, total| {
+        on_progress(done, total, "Downloading system image...");
+    })?;
+
+    on_progress(entry.size_bytes, entry.size_bytes.max(1), "Extracting system image...");
+    println!("Extracting system image (this may take ~20–40s for Play Store images)...");
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Expand-Archive -LiteralPath $env:DROIDVM_ZIP -DestinationPath $env:DROIDVM_DST -Force",
+        ])
+        .env("DROIDVM_ZIP", &zip_path)
+        .env("DROIDVM_DST", &dest_dir)
+        .status()
+        .map_err(|e| format!("Failed to extract archive: {e}"))?;
+    if !status.success() {
+        return Err(format!("Expand-Archive exited with {status}"));
+    }
+    let _ = fs::remove_file(&zip_path);
+    on_progress(entry.size_bytes, entry.size_bytes.max(1), "Done");
+
+    find_installed_image_flavor(api_level, flavor).ok_or_else(|| {
+        format!(
+            "Extracted {} but could not locate kernel-ranchu and system.img",
+            dest_dir.display()
+        )
+    })
+}
+
+/// Download and unpack an official `x86_64` image for `api_level` (34–36) and `flavor`.
+pub fn download_and_extract(
+    api_level: u32,
+    flavor: ImageFlavor,
+) -> Result<InstalledAndroidImage, String> {
+    download_and_extract_with_progress(api_level, flavor, |_, _, _| {})
+}
+
+/// Locate an already-installed Android `x86_64` image for `flavor`.
+pub fn find_installed_image_flavor(
+    api_level: u32,
+    flavor: ImageFlavor,
+) -> Option<InstalledAndroidImage> {
+    let base = images_root_dir().join(format!("android-{api_level}-{}", flavor.dir_slug()));
+    for cand in [base.clone(), base.join("x86_64")] {
+        let kernel = cand.join("kernel-ranchu");
+        let system_img = cand.join("system.img");
+        if kernel.is_file() && system_img.is_file() {
+            let ramdisk = cand.join("ramdisk.img");
+            let vendor = cand.join("vendor.img");
+            let userdata = cand.join("userdata.img");
+            let enc = cand.join("encryptionkey.img");
+            let vb_path = cand.join("VerifiedBootParams.textproto");
+            let verified_boot_params = fs::read_to_string(&vb_path)
+                .map(|txt| {
+                    txt.lines()
+                        .filter_map(|line| {
+                            let l = line.trim();
+                            let rest = l.strip_prefix("param:")?.trim();
+                            Some(rest.trim_matches('"').to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Some(InstalledAndroidImage {
+                dir: cand,
+                kernel,
+                ramdisk: ramdisk.is_file().then_some(ramdisk),
+                system_img,
+                vendor_img: vendor.is_file().then_some(vendor),
+                userdata_img: userdata.is_file().then_some(userdata),
+                encryptionkey_img: enc.is_file().then_some(enc),
+                verified_boot_params,
+            });
+        }
+    }
+    None
+}
+
+/// Locate an already-installed Android `x86_64` image (prefers Play Store if installed, else AOSP).
+pub fn find_installed_image(api_level: u32) -> Option<InstalledAndroidImage> {
+    find_installed_image_flavor(api_level, ImageFlavor::PlayStore)
+        .or_else(|| find_installed_image_flavor(api_level, ImageFlavor::Aosp))
+}
+
+// --- Zero-dependency HTTPS WinHTTP Client ---
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct WinHttpHandle(*mut core::ffi::c_void);
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn open_https_request(host: &str, path: &str) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle), String> {
+    let ua = to_wide("DroidVM/0.1");
+    let session = unsafe {
+        WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err("WinHttpOpen failed".into());
+    }
+    let session = WinHttpHandle(session);
+
+    let host_w = to_wide(host);
+    let conn = unsafe { WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0) };
+    if conn.is_null() {
+        return Err(format!("WinHttpConnect({host}) failed"));
+    }
+    let conn = WinHttpHandle(conn);
+
+    let verb_w = to_wide("GET");
+    let path_w = to_wide(path);
+    let req = unsafe {
+        WinHttpOpenRequest(
+            conn.0,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    };
+    if req.is_null() {
+        return Err(format!("WinHttpOpenRequest({path}) failed"));
+    }
+    let req = WinHttpHandle(req);
+
+    unsafe {
+        WinHttpSendRequest(req.0, None, None, 0, 0, 0)
+            .map_err(|e| format!("WinHttpSendRequest failed: {e}"))?;
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut())
+            .map_err(|e| format!("WinHttpReceiveResponse failed: {e}"))?;
+    }
+
+    let mut status_code = 0u32;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| format!("WinHttpQueryHeaders failed: {e}"))?;
+    }
+    if !(200..300).contains(&status_code) {
+        return Err(format!("HTTPS GET https://{host}{path} returned HTTP {status_code}"));
+    }
+
+    Ok((session, conn, req))
+}
+
+fn winhttp_get_string(host: &str, path: &str) -> Result<String, String> {
+    let (_s, _c, req) = open_https_request(host, path)?;
+    let mut out = Vec::with_capacity(64 * 1024);
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let mut avail = 0u32;
+        unsafe {
+            WinHttpQueryDataAvailable(req.0, &mut avail)
+                .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
+        }
+        if avail == 0 {
+            break;
+        }
+        let want = (avail as usize).min(buf.len()) as u32;
+        let mut read = 0u32;
+        unsafe {
+            WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read)
+                .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
+        }
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..read as usize]);
+        if out.len() > 16 * 1024 * 1024 {
+            return Err("Manifest exceeded 16 MiB cap".into());
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("Invalid UTF-8 manifest: {e}"))
+}
+
+fn winhttp_download_file_cb<F: FnMut(u64, u64)>(
+    host: &str,
+    path: &str,
+    dest: &Path,
+    expected_bytes: u64,
+    mut on_bytes: F,
+) -> Result<(), String> {
+    let (_s, _c, req) = open_https_request(host, path)?;
+    let tmp = dest.with_extension("part");
+    let mut file = File::create(&tmp).map_err(|e| format!("Create {} failed: {e}", tmp.display()))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    let mut last_pct = 999u64;
+
+    loop {
+        let mut avail = 0u32;
+        unsafe {
+            WinHttpQueryDataAvailable(req.0, &mut avail)
+                .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
+        }
+        if avail == 0 {
+            break;
+        }
+        let want = (avail as usize).min(buf.len()) as u32;
+        let mut read = 0u32;
+        unsafe {
+            WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read)
+                .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
+        }
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buf[..read as usize])
+            .map_err(|e| format!("Disk write failed: {e}"))?;
+        total += read as u64;
+        on_bytes(total, expected_bytes);
+        if let Some(raw_pct) = (total * 100).checked_div(expected_bytes) {
+            let pct = raw_pct.min(100);
+            if pct >= last_pct + 5 || last_pct == 999 || pct == 100 {
+                print!("\r  Progress: {pct}% ({:.1} / {:.1} MiB)", total as f64 / 1_048_576.0, expected_bytes as f64 / 1_048_576.0);
+                let _ = std::io::stdout().flush();
+                last_pct = pct;
+            }
+        }
+    }
+    println!();
+    file.flush().map_err(|e| format!("Flush failed: {e}"))?;
+    drop(file);
+    fs::rename(&tmp, dest).map_err(|e| format!("Rename to {} failed: {e}", dest.display()))?;
+    Ok(())
+}

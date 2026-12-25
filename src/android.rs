@@ -1,0 +1,336 @@
+//! External high-performance 3D GPU runtime orchestrator:
+//! - Managed Google WHPX + `gfxstream` Vulkan/ANGLE runtime (`%LOCALAPPDATA%\DroidVM\gpu-runtime`)
+//! - Optional `crosvm.exe` or `qemu-system-x86_64.exe` on `PATH`
+//!
+//! Automatically provisions a self-contained DroidVM SDK/AVD directory pointing
+//! straight at our downloaded AOSP Android 14/15 `x86_64` image so one command
+//! boots full RTX/Vulkan hardware-accelerated Android Home Screen + ADB!
+
+use crate::images::{
+    ImageFlavor, InstalledAndroidImage, droidvm_data_dir, find_installed_gpu_runtime,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalVmm {
+    GfxstreamEmulator,
+    Crosvm,
+    QemuWhpx,
+}
+
+pub struct DetectedBackend {
+    pub kind: ExternalVmm,
+    pub path: PathBuf,
+}
+
+pub struct GfxstreamAvdOptions {
+    pub api_level: u32,
+    pub flavor: ImageFlavor,
+    pub ram_mb: usize,
+    pub cpus: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub headless: bool,
+    pub gaming: bool,
+    pub cold_boot: bool,
+    pub adb_port: u16,
+}
+
+/// Detect installed 3D GPU VMM runtime (managed DroidVM `gpu-runtime` preferred,
+/// followed by `crosvm.exe` and `qemu-system-x86_64.exe`).
+pub fn detect_external_vmm() -> Option<DetectedBackend> {
+    if let Some(emu) = find_installed_gpu_runtime() {
+        return Some(DetectedBackend {
+            kind: ExternalVmm::GfxstreamEmulator,
+            path: emu,
+        });
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for (exe, kind) in [
+            ("crosvm.exe", ExternalVmm::Crosvm),
+            ("qemu-system-x86_64.exe", ExternalVmm::QemuWhpx),
+        ] {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join(exe);
+                if cand.is_file() {
+                    return Some(DetectedBackend { kind, path: cand });
+                }
+            }
+        }
+    }
+    let qemu_default = PathBuf::from(r"C:\Program Files\qemu\qemu-system-x86_64.exe");
+    if qemu_default.is_file() {
+        return Some(DetectedBackend {
+            kind: ExternalVmm::QemuWhpx,
+            path: qemu_default,
+        });
+    }
+    None
+}
+
+/// Provision a self-contained AVD folder in `%LOCALAPPDATA%\DroidVM\avd\`
+/// backed by `installed` (AOSP or Google Play Store + ARM64 `libndk_translation`)
+/// and build the WHPX + RTX/Vulkan `gfxstream` launch command.
+pub fn build_gfxstream_avd_command(
+    emulator_exe: &Path,
+    installed: &InstalledAndroidImage,
+    opts: &GfxstreamAvdOptions,
+) -> Result<(Command, u16), String> {
+    let sdk_root = droidvm_data_dir().join("sdk");
+    let avd_home = droidvm_data_dir().join("avd");
+    let flavor_tag = opts.flavor.sdk_tag();
+    let avd_name = match opts.flavor {
+        ImageFlavor::Aosp => format!("droidvm_api{}", opts.api_level),
+        ImageFlavor::PlayStore => format!("droidvm_api{}_playstore", opts.api_level),
+    };
+    let avd_dir = avd_home.join(format!("{avd_name}.avd"));
+    let sysimg_rel = format!("system-images\\android-{}\\{flavor_tag}\\x86_64", opts.api_level);
+    let sysimg_link = sdk_root.join(&sysimg_rel);
+
+    fs::create_dir_all(&avd_dir)
+        .map_err(|e| format!("Failed to create AVD dir {}: {e}", avd_dir.display()))?;
+    fs::create_dir_all(
+        sdk_root
+            .join("platforms")
+            .join(format!("android-{}", opts.api_level)),
+    )
+    .map_err(|e| format!("Failed to create SDK platforms dir: {e}"))?;
+    fs::create_dir_all(sdk_root.join("platform-tools"))
+        .map_err(|e| format!("Failed to create SDK platform-tools dir: {e}"))?;
+    if let Some(parent) = sysimg_link.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create system-images parent dir: {e}"))?;
+    }
+
+    if !sysimg_link.exists() {
+        let status = Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &sysimg_link.to_string_lossy(),
+                &installed.dir.to_string_lossy(),
+            ])
+            .status()
+            .map_err(|e| format!("mklink /J failed: {e}"))?;
+        if !status.success() {
+            return Err(format!("Failed to create system-image junction ({status})"));
+        }
+    }
+
+    if let Some(emu_dir) = emulator_exe.parent() {
+        let emu_link = sdk_root.join("emulator");
+        if !emu_link.exists() {
+            let _ = Command::new("cmd.exe")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &emu_link.to_string_lossy(),
+                    &emu_dir.to_string_lossy(),
+                ])
+                .status();
+        }
+    }
+
+    let playstore_enabled = opts.flavor == ImageFlavor::PlayStore;
+    let data_mb = if opts.gaming || playstore_enabled {
+        8192
+    } else {
+        2048
+    };
+    let orientation = if opts.width > opts.height {
+        "Landscape"
+    } else {
+        "Portrait"
+    };
+    // Emulator `hw.lcd.width` / `hw.lcd.height` are always defined in portrait base coords
+    // while `hw.initialOrientation` rotates the viewport to Landscape!
+    let (lcd_w, lcd_h) = if opts.width > opts.height {
+        (opts.height, opts.width)
+    } else {
+        (opts.width, opts.height)
+    };
+    let tag_display = match opts.flavor {
+        ImageFlavor::Aosp => "Default Android System Image",
+        ImageFlavor::PlayStore => "Google Play",
+    };
+
+    let ini_path = avd_home.join(format!("{avd_name}.ini"));
+    let ini_body = format!(
+        "avd.ini.encoding=UTF-8\n\
+         path={}\n\
+         path.rel=avd/{avd_name}.avd\n\
+         target=android-{}\n",
+        avd_dir.display(),
+        opts.api_level
+    );
+    fs::write(&ini_path, ini_body)
+        .map_err(|e| format!("Failed to write {}: {e}", ini_path.display()))?;
+
+    let cfg_path = avd_dir.join("config.ini");
+    let cfg_body = format!(
+        "AvdId={avd_name}\n\
+         PlayStore.enabled={playstore_enabled}\n\
+         abi.type=x86_64\n\
+         avd.ini.displayname=DroidVM Android API {} ({})\n\
+         avd.ini.encoding=UTF-8\n\
+         disk.dataPartition.size={data_mb}M\n\
+         fastboot.forceColdBoot=no\n\
+         hw.accelerometer=yes\n\
+         hw.arc=false\n\
+         hw.audioInput=yes\n\
+         hw.battery=yes\n\
+         hw.camera.back=emulated\n\
+         hw.camera.front=emulated\n\
+         hw.cpu.arch=x86_64\n\
+         hw.cpu.ncore={}\n\
+         hw.dPad=no\n\
+         hw.device.name=pixel_7\n\
+         hw.gps=yes\n\
+         hw.gpu.enabled=yes\n\
+         hw.gpu.mode=host\n\
+         hw.initialOrientation={orientation}\n\
+         hw.keyboard=yes\n\
+         hw.lcd.density=320\n\
+         hw.lcd.height={lcd_h}\n\
+         hw.lcd.vsync={}\n\
+         hw.lcd.width={lcd_w}\n\
+         hw.mainKeys=no\n\
+         hw.ramSize={}\n\
+         hw.sdCard=yes\n\
+         hw.sensors.orientation=yes\n\
+         hw.sensors.proximity=yes\n\
+         hw.trackBall=no\n\
+         image.sysdir.1={sysimg_rel}\\\n\
+         runtime.network.latency=none\n\
+         runtime.network.speed=full\n\
+         showDeviceFrame=no\n\
+         skin.dynamic=yes\n\
+         tag.display={tag_display}\n\
+         tag.id={flavor_tag}\n\
+         vm.heapSize=512\n",
+        opts.api_level,
+        opts.flavor.label(),
+        opts.cpus,
+        opts.fps.clamp(30, 240),
+        opts.ram_mb
+    );
+    fs::write(&cfg_path, cfg_body)
+        .map_err(|e| format!("Failed to write {}: {e}", cfg_path.display()))?;
+
+    let console_port = if opts.adb_port > 5554 && opts.adb_port % 2 == 1 {
+        opts.adb_port - 1
+    } else {
+        5554
+    };
+
+    let mut cmd = Command::new(emulator_exe);
+    cmd.env("ANDROID_SDK_ROOT", &sdk_root)
+        .env("ANDROID_HOME", &sdk_root)
+        .env("ANDROID_AVD_HOME", &avd_home)
+        .args([
+            "-avd",
+            &avd_name,
+            "-accel",
+            "on",
+            "-gpu",
+            "host",
+            "-memory",
+            &opts.ram_mb.to_string(),
+            "-cores",
+            &opts.cpus.to_string(),
+            "-port",
+            &console_port.to_string(),
+            "-feature",
+            "Vulkan,GLDirectMem,VulkanQueueSubmitWithCommands",
+            "-no-boot-anim",
+            "-no-metrics",
+        ]);
+    if opts.cold_boot {
+        cmd.args(["-no-snapshot-load", "-no-snapshot-save"]);
+    }
+    if opts.headless {
+        cmd.args(["-no-window", "-no-audio"]);
+    }
+    Ok((cmd, console_port))
+}
+
+/// Build the optimal low-latency WHPX + VirtIO command line for launching via `crosvm` / QEMU.
+pub fn build_android_launch_command(
+    backend: &DetectedBackend,
+    kernel: &Path,
+    initrd: Option<&Path>,
+    system_img: &Path,
+    ram_mb: usize,
+    cpus: u32,
+    adb_port: u16,
+) -> Command {
+    let mut cmd = Command::new(&backend.path);
+    match backend.kind {
+        ExternalVmm::GfxstreamEmulator => {
+            cmd.args(["-accel", "on", "-gpu", "host"]);
+        }
+        ExternalVmm::Crosvm => {
+            cmd.args([
+                "run",
+                "--hypervisor",
+                "whpx",
+                "--cpus",
+                &cpus.to_string(),
+                "--mem",
+                &ram_mb.to_string(),
+                "--gpu",
+                "backend=gfxstream,context-types=gfxstream-vulkan:gfxstream-gles",
+                "--block",
+                &format!("path={},ro", system_img.display()),
+                "--params",
+                "console=ttyS0 androidboot.hardware=cutf_cvm androidboot.hardware.vulkan=ranchu androidboot.hardware.egl=angle",
+            ]);
+            if let Some(rd) = initrd {
+                cmd.args(["--initrd", &rd.to_string_lossy()]);
+            }
+            cmd.arg(kernel);
+        }
+        ExternalVmm::QemuWhpx => {
+            cmd.args([
+                "-accel",
+                "whpx",
+                "-cpu",
+                "host",
+                "-smp",
+                &cpus.to_string(),
+                "-m",
+                &format!("{ram_mb}M"),
+                "-device",
+                "virtio-vga-gl",
+                "-display",
+                "sdl,gl=on",
+                "-device",
+                "virtio-keyboard-pci",
+                "-device",
+                "virtio-tablet-pci",
+                "-drive",
+                &format!(
+                    "file={},if=virtio,format=raw,aio=threads",
+                    system_img.display()
+                ),
+                "-netdev",
+                &format!("user,id=net0,hostfwd=tcp:127.0.0.1:{adb_port}-:5555"),
+                "-device",
+                "virtio-net-pci,netdev=net0",
+                "-kernel",
+                &kernel.to_string_lossy(),
+                "-append",
+                "console=ttyS0 androidboot.hardware=ranchu",
+            ]);
+            if let Some(rd) = initrd {
+                cmd.args(["-initrd", &rd.to_string_lossy()]);
+            }
+        }
+    }
+    cmd
+}

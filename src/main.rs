@@ -1,0 +1,830 @@
+//! DroidVM — High-performance Windows Android emulator core in pure Rust.
+//!
+//! Architecture:
+//! - Hardware virtualization via Windows Hypervisor Platform (`WHPX` / `WinHvPlatform.dll`)
+//!   with SMP multi-vCPU, in-hypervisor XApic, IOAPIC (`0xFEC0_0000`), Dual 8259 PIC,
+//!   ACPI 2.0+ tables (RSDP/XSDT/FADT/MADT/DSDT), and `WinHvEmulation.dll` emulation
+//! - Spec-compliant Split VirtIO-MMIO v2 devices (`virtio-blk`, `virtio-gpu` 2D/3D
+//!   `virgl`/`gfxstream`, `virtio-input`, `virtio-console`) + 16550A COM1 UART
+//! - Linux/Android GKI x86_64 `bzImage` loader + built-in 64-bit WHPX hardware demo
+//! - Interactive native Win32 + Direct3D 11 DXGI Flip-Model studio frontend
+//! - Official AOSP Android 14/15/16 `x86_64` image catalog/downloader + ADB integration
+
+mod acpi;
+mod adb;
+mod android;
+mod boot;
+mod display;
+mod gfxstream;
+mod images;
+mod irq;
+mod keymapper;
+mod launcher;
+mod memory;
+mod pc_devices;
+mod pci;
+mod serial;
+mod virtio;
+mod vmm;
+mod whpx;
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use virtio::input::SharedInput;
+use vmm::{SharedFramebuffer, VmConfig, VmTelemetry, WhpxVm, default_linux_cmdline};
+
+fn print_help() {
+    println!(
+        "Valkyr v{} — Pure-Rust Windows WHPX + RTX Vulkan Android Gaming Emulator\n\
+         \n\
+         USAGE:\n\
+           valkyr                      Open the Valkyr Android Gaming Studio GUI\n\
+           valkyr [OPTIONS]\n\
+         \n\
+         OPTIONS:\n\
+           --launcher                  Explicitly open the Valkyr Launcher GUI\n\
+           --demo-window               Open built-in WHPX + Direct3D 11 DXGI Flip-Model hardware demo\n\
+           --probe                     Check WHPX, XApic, GPU/Vulkan/gfxstream, ADB, and Android images\n\
+           --list-android              Fetch official AOSP + Google Play Store (ARM64) x86_64 image catalog\n\
+           --download-android <32..36> Download & extract official Android 12–16 x86_64 image (add --playstore for Play Store + ARM64)\n\
+           --playstore                 Select Google Play Store + ARM64 libndk_translation image flavor\n\
+           --install-gpu-runtime       Download official Windows WHPX + gfxstream Vulkan/ANGLE 3D runtime\n\
+           --android <32..36>          Boot an installed Android 12–16 x86_64 image\n\
+           --gpu-3d                    Use full RTX/Vulkan gfxstream 3D Home Screen runtime (with --android)\n\
+           --gaming                    Gaming preset: Play Store + ARM64, 4 GB RAM, 6 vCPUs, 120 FPS, 1600×900, keymapper ON\n\
+           --debloat                   Optimize a running Android instance for gaming (disables ~30 bloat apps + 0x animations)\n\
+           --restore-bloat             Re-enable default Android apps & 1.0x animations on a running instance\n\
+           --fps <60|120>              Display VSync refresh rate for --android --gpu-3d (default: 120 in gaming, 60 otherwise)\n\
+           --cold-boot                 Skip Quick-Boot snapshot load/save for a clean cold boot\n\
+           --keymap <fps|moba|action|PATH>  Enable 125 Hz multi-touch WASD + Mouse-Look keymapper (F8 toggle, F9 hot-reload)\n\
+           --pure-rust                 Force DroidVM's built-in pure-Rust WHPX VMM (with --android)\n\
+           --headless                  Run WHPX guest headless (serial console / benchmark mode)\n\
+           --timeout-secs <N>          Stop headless Linux/Android guest cleanly after N seconds\n\
+           --frames <N>                Stop built-in WHPX guest after N rendered frames (0 = continuous)\n\
+           --ram-mb <MB>               Guest RAM in MiB (default: 128 for demo, 1024+ for Android)\n\
+           --vcpus <N>                 Virtual CPU count (default: 2)\n\
+           --width <PX>                Framebuffer width (default: 960)\n\
+           --height <PX>               Framebuffer height (default: 540)\n\
+           --kernel <PATH>             Boot an x86_64 Linux/Android GKI bzImage directly on WHPX\n\
+           --initrd <PATH>             Optional initramfs/ramdisk for --kernel\n\
+           --disk <PATH>               Attach a raw disk image to VirtIO-BLK 0\n\
+           --cmdline <STR>             Override Linux kernel command line\n\
+           --adb-port <PORT>           Host TCP port bridged to guest adbd via VirtIO-Vsock (default: 5555)\n\
+           --apk <PATH>                Install an APK via discovered adb.exe\n\
+           -h, --help                  Show this help",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn run_probe() -> Result<(), String> {
+    let whpx_ok = whpx::is_whpx_present()?;
+    let feats = whpx::whpx_features_raw().unwrap_or(0);
+    let xapic_ok = whpx::Partition::new(1)
+        .map(|p| p.xapic_enabled())
+        .unwrap_or(false);
+    let gpu = gfxstream::probe_host_gpu();
+
+    println!("WHPX HypervisorPresent : {whpx_ok}");
+    println!("WHPX Features Bitmask  : {feats:#018x}");
+    println!("WHPX In-Kernel XApic   : {xapic_ok}");
+    println!(
+        "Host GPU (DXGI)        : {} ({} MiB VRAM)",
+        gpu.adapter_name, gpu.dedicated_vram_mb
+    );
+    match gpu.vulkan_version {
+        Some((maj, min, pat)) => println!("Host Vulkan Runtime    : {maj}.{min}.{pat} (vulkan-1.dll)"),
+        None => println!("Host Vulkan Runtime    : not found"),
+    }
+    match gpu.gfxstream_dll {
+        Some(dll) => println!("Native 3D Bridge DLL   : {dll}"),
+        None => println!("Native 3D Bridge DLL   : built-in VirtIO-GPU 2D/3D + D3D11 scanout"),
+    }
+    match adb::find_adb() {
+        Some(p) => println!("ADB                    : {}", p.display()),
+        None => println!("ADB                    : not found"),
+    }
+    match android::detect_external_vmm() {
+        Some(b) => println!("External 3D VMM        : {:?} ({})", b.kind, b.path.display()),
+        None => println!("External 3D VMM        : none (using built-in Rust WHPX VMM)"),
+    }
+    for api in [31u32, 32, 33, 34, 35, 36] {
+        if let Some(img) = images::find_installed_image_flavor(api, images::ImageFlavor::PlayStore) {
+            println!("Installed Android {api} PS: {}", img.dir.display());
+        }
+        if let Some(img) = images::find_installed_image_flavor(api, images::ImageFlavor::Aosp) {
+            println!("Installed Android {api}   : {}", img.dir.display());
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = real_main() {
+        eprintln!("valkyr error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn real_main() -> Result<(), String> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.is_empty() {
+        return launcher::run_launcher();
+    }
+    let mut args = raw_args.into_iter();
+    let mut cfg = VmConfig::default();
+    let mut headless = false;
+    let mut open_launcher = false;
+    let mut _demo_window = false;
+    let mut probe = false;
+    let mut list_android = false;
+    let mut install_gpu_rt = false;
+    let mut force_gpu_3d = false;
+    let mut force_pure_rust = false;
+    let mut playstore = false;
+    let mut gaming = false;
+    let mut cold_boot = false;
+    let mut do_debloat = false;
+    let mut do_restore_bloat = false;
+    let mut fps_opt: Option<u32> = None;
+    let mut keymap_spec: Option<String> = None;
+    let mut width_set = false;
+    let mut height_set = false;
+    let mut ram_set = false;
+    let mut vcpus_set = false;
+    let mut download_api: Option<u32> = None;
+    let mut boot_api: Option<u32> = None;
+    let mut apk: Option<PathBuf> = None;
+    let mut custom_cmdline: Option<String> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "--launcher" => open_launcher = true,
+            "--demo-window" => _demo_window = true,
+            "--probe" => probe = true,
+            "--list-android" => list_android = true,
+            "--install-gpu-runtime" => install_gpu_rt = true,
+            "--gpu-3d" => force_gpu_3d = true,
+            "--playstore" => playstore = true,
+            "--cold-boot" => cold_boot = true,
+            "--debloat" => do_debloat = true,
+            "--restore-bloat" => do_restore_bloat = true,
+            "--fps" => {
+                let v = args.next().ok_or("--fps requires a number (e.g. 60 or 120)")?;
+                fps_opt = Some(v.parse().map_err(|_| "invalid --fps value")?);
+            }
+            "--gaming" => {
+                gaming = true;
+                force_gpu_3d = true;
+                playstore = true;
+            }
+            "--keymap" => {
+                keymap_spec = Some(
+                    args.next()
+                        .ok_or("--keymap requires fps, moba, action, or a .cfg file path")?,
+                );
+            }
+            "--pure-rust" => force_pure_rust = true,
+            "--download-android" => {
+                let v = args
+                    .next()
+                    .ok_or("--download-android requires API level (34 or 35)")?;
+                download_api = Some(v.parse().map_err(|_| "invalid API level")?);
+            }
+            "--android" => {
+                let v = args
+                    .next()
+                    .ok_or("--android requires API level (34 or 35)")?;
+                boot_api = Some(v.parse().map_err(|_| "invalid API level")?);
+            }
+            "--headless" => headless = true,
+            "--timeout-secs" => {
+                let v = args
+                    .next()
+                    .ok_or("--timeout-secs requires a number")?;
+                cfg.timeout_secs = v.parse().map_err(|_| "invalid --timeout-secs value")?;
+            }
+            "--frames" => {
+                let v = args.next().ok_or("--frames requires a number")?;
+                cfg.max_frames = v.parse().map_err(|_| "invalid --frames value")?;
+            }
+            "--ram-mb" => {
+                let v = args.next().ok_or("--ram-mb requires a number")?;
+                cfg.ram_mb = v.parse().map_err(|_| "invalid --ram-mb value")?;
+                ram_set = true;
+            }
+            "--vcpus" => {
+                let v = args.next().ok_or("--vcpus requires a number")?;
+                cfg.vcpus = v.parse().map_err(|_| "invalid --vcpus value")?;
+                vcpus_set = true;
+            }
+            "--width" => {
+                let v = args.next().ok_or("--width requires a number")?;
+                cfg.width = v.parse().map_err(|_| "invalid --width value")?;
+                width_set = true;
+            }
+            "--height" => {
+                let v = args.next().ok_or("--height requires a number")?;
+                cfg.height = v.parse().map_err(|_| "invalid --height value")?;
+                height_set = true;
+            }
+            "--kernel" => {
+                cfg.kernel_path = Some(PathBuf::from(
+                    args.next().ok_or("--kernel requires a path")?,
+                ));
+            }
+            "--initrd" => {
+                cfg.initrd_path = Some(PathBuf::from(
+                    args.next().ok_or("--initrd requires a path")?,
+                ));
+            }
+            "--disk" => {
+                cfg.disk_path = Some(PathBuf::from(
+                    args.next().ok_or("--disk requires a path")?,
+                ));
+            }
+            "--cmdline" => {
+                custom_cmdline = Some(args.next().ok_or("--cmdline requires a string")?);
+            }
+            "--adb-port" => {
+                let v = args.next().ok_or("--adb-port requires a port number")?;
+                cfg.adb_port = v.parse().map_err(|_| "invalid --adb-port value")?;
+            }
+            "--apk" => {
+                apk = Some(PathBuf::from(args.next().ok_or("--apk requires a path")?));
+            }
+            other => return Err(format!("Unknown argument: {other}")),
+        }
+    }
+
+    if open_launcher {
+        return launcher::run_launcher();
+    }
+
+    if probe {
+        return run_probe();
+    }
+
+    if list_android {
+        println!("Official Google Play Store + ARM64 (libndk_translation) x86_64 Images:");
+        for e in images::fetch_catalog(images::ImageFlavor::PlayStore)? {
+            println!(
+                "  API {:<2} | {:<40} | {:>7.1} MiB | {}",
+                e.api_level,
+                e.display_name,
+                e.size_mib(),
+                e.zip_filename
+            );
+        }
+        println!("\nOfficial AOSP x86_64 System Images:");
+        for e in images::fetch_catalog(images::ImageFlavor::Aosp)? {
+            println!(
+                "  API {:<2} | {:<40} | {:>7.1} MiB | {}",
+                e.api_level,
+                e.display_name,
+                e.size_mib(),
+                e.zip_filename
+            );
+        }
+        println!(
+            "\nRecommended for mobile gaming:\n  droidvm --download-android 34 --playstore\n  droidvm --android 34 --gaming"
+        );
+        return Ok(());
+    }
+
+    if install_gpu_rt {
+        let exe = images::install_gpu_runtime()?;
+        println!(
+            "Installed Windows WHPX + gfxstream Vulkan/ANGLE 3D runtime:\n  Binary : {}\n\nLaunch full 3D Android 14 Home Screen with:\n  droidvm --android 34 --gpu-3d",
+            exe.display()
+        );
+        return Ok(());
+    }
+
+    if let Some(api) = download_api {
+        let flavor = if playstore {
+            images::ImageFlavor::PlayStore
+        } else {
+            images::ImageFlavor::Aosp
+        };
+        let installed = images::download_and_extract(api, flavor)?;
+        println!(
+            "Installed Android API {api} [{}]:\n  Kernel : {}\n  System : {}",
+            flavor.label(),
+            installed.kernel.display(),
+            installed.system_img.display()
+        );
+        return Ok(());
+    }
+
+    if do_debloat {
+        let rep = adb::optimize_for_gaming(None)?;
+        println!(
+            "Gaming optimization complete: disabled {}/{} bloat packages, animations=0x, stay-awake=ON (RAM available: {:?} MiB -> {:?} MiB)",
+            rep.modified_count,
+            rep.total_checked,
+            rep.ram_avail_before_mb,
+            rep.ram_avail_after_mb
+        );
+        return Ok(());
+    }
+
+    if do_restore_bloat {
+        let rep = adb::restore_default_apps(None)?;
+        println!(
+            "Restored {}/{} default Android packages and 1.0x UI animations.",
+            rep.modified_count, rep.total_checked
+        );
+        return Ok(());
+    }
+
+    if let Some(apk_path) = apk {
+        let out = adb::install_apk(&apk_path, None)?;
+        println!("{out}");
+        return Ok(());
+    }
+
+    let mut mode_label = String::from("WHPX + DXGI Flip-Model");
+
+    if let Some(api) = boot_api {
+        let (flavor, installed) = if playstore {
+            let img = images::find_installed_image_flavor(api, images::ImageFlavor::PlayStore)
+                .ok_or_else(|| {
+                    format!(
+                        "Android API {api} Play Store + ARM64 image is not downloaded yet.\nRun: droidvm --download-android {api} --playstore"
+                    )
+                })?;
+            (images::ImageFlavor::PlayStore, img)
+        } else if let Some(img) =
+            images::find_installed_image_flavor(api, images::ImageFlavor::PlayStore)
+        {
+            (images::ImageFlavor::PlayStore, img)
+        } else if let Some(img) =
+            images::find_installed_image_flavor(api, images::ImageFlavor::Aosp)
+        {
+            (images::ImageFlavor::Aosp, img)
+        } else {
+            return Err(format!(
+                "Android API {api} is not downloaded yet. Run: droidvm --download-android {api} --playstore"
+            ));
+        };
+
+        let use_external = if force_pure_rust {
+            false
+        } else if force_gpu_3d {
+            true
+        } else {
+            !headless && android::detect_external_vmm().is_some()
+        };
+        if use_external {
+            let ext = android::detect_external_vmm().ok_or_else(|| {
+                "No 3D GPU runtime installed yet. Run: droidvm --install-gpu-runtime".to_string()
+            })?;
+            let ram_mb = if ram_set {
+                cfg.ram_mb
+            } else if gaming {
+                4096
+            } else {
+                cfg.ram_mb.max(2048)
+            };
+            let cpus = if vcpus_set {
+                cfg.vcpus
+            } else if gaming {
+                6
+            } else {
+                cfg.vcpus.max(4)
+            };
+            let width = if width_set {
+                cfg.width
+            } else if gaming {
+                1600
+            } else {
+                720
+            };
+            let height = if height_set {
+                cfg.height
+            } else if gaming {
+                900
+            } else {
+                1280
+            };
+            let fps = fps_opt.unwrap_or(if gaming { 120 } else { 60 });
+            println!(
+                "Launching Android API {api} [{}] via {:?} (WHPX {} vCPUs, {} MiB RAM, {} FPS, {}×{}, RTX/Vulkan host GPU)...",
+                flavor.label(),
+                ext.kind,
+                cpus,
+                ram_mb,
+                fps,
+                width,
+                height
+            );
+            let (mut cmd, console_port) = match ext.kind {
+                android::ExternalVmm::GfxstreamEmulator => android::build_gfxstream_avd_command(
+                    &ext.path,
+                    &installed,
+                    &android::GfxstreamAvdOptions {
+                        api_level: api,
+                        flavor,
+                        ram_mb,
+                        cpus,
+                        width,
+                        height,
+                        fps,
+                        headless,
+                        gaming,
+                        cold_boot,
+                        adb_port: cfg.adb_port,
+                    },
+                )?,
+                _ => (
+                    android::build_android_launch_command(
+                        &ext,
+                        &installed.kernel,
+                        installed.ramdisk.as_deref(),
+                        &installed.system_img,
+                        ram_mb,
+                        cpus,
+                        cfg.adb_port,
+                    ),
+                    5554,
+                ),
+            };
+
+            let effective_keymap = keymap_spec.or_else(|| gaming.then(|| "fps".to_string()));
+            let km_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let km_handle = if !headless && let Some(ref spec) = effective_keymap {
+                let (profile, cfg_path) = keymapper::load_or_create_profile(spec)?;
+                println!("  Keymap : {} ({})", profile.name, cfg_path.display());
+                Some(keymapper::spawn_keymapper(
+                    profile,
+                    cfg_path,
+                    console_port,
+                    km_stop.clone(),
+                ))
+            } else {
+                None
+            };
+
+            let status = cmd
+                .status()
+                .map_err(|e| format!("Failed to start 3D GPU VMM: {e}"))?;
+            km_stop.store(true, Ordering::Release);
+            if let Some(h) = km_handle {
+                let _ = h.join();
+            }
+            if !status.success() {
+                return Err(format!("3D GPU VMM exited with {status}"));
+            }
+            return Ok(());
+        }
+        // Boot real Android GKI `kernel-ranchu` + `ramdisk.img` + VirtIO-PCI Modern disks
+        // (`system.img` = vbmeta+super, `metadata-rw.img` @ PCI 00:06.0, `userdata-rw.img` = vdc, `vendor.img`)
+        // directly on DroidVM's pure-Rust WHPX VMM!
+        cfg.ram_mb = cfg.ram_mb.max(2048);
+        let metadata_rw = installed.ensure_writable_disk(
+            installed.encryptionkey_img.as_deref(),
+            "metadata-rw.img",
+            18 * 1024 * 1024,
+        )?;
+        let userdata_rw = installed.ensure_formatted_userdata()?;
+        cfg.kernel_path = Some(installed.kernel);
+        cfg.initrd_path = installed.ramdisk;
+        cfg.disk_path = Some(installed.system_img);
+        cfg.metadata_disk_path = Some(metadata_rw);
+        cfg.userdata_disk_path = Some(userdata_rw);
+        cfg.vendor_disk_path = installed.vendor_img;
+        let mut extra = vec![
+            "androidboot.hardware=ranchu".to_string(),
+            "androidboot.selinux=permissive".to_string(),
+            "androidboot.console=ttyS0".to_string(),
+            "androidboot.serialconsole=1".to_string(),
+            "androidboot.boot_devices=pci0000:00/0000:00:04.0,pci0000:00/0000:00:06.0".to_string(),
+            "androidboot.verifiedbootstate=orange".to_string(),
+            "androidboot.vbmeta.device_state=unlocked".to_string(),
+            "androidboot.hardwareegl=angle".to_string(),
+            "androidboot.hardware.vulkan=pastel".to_string(),
+            "androidboot.qemu.cpuvulkan.version=4202496".to_string(),
+            "androidboot.opengles.version=196608".to_string(),
+        ];
+        extra.extend(installed.verified_boot_params);
+        cfg.cmdline = default_linux_cmdline(cfg.vendor_disk_path.is_some(), &extra);
+        mode_label = format!("Android API {api} GKI · WHPX SMP ({} vCPUs)", cfg.vcpus);
+    }
+
+    if let Some(cmd) = custom_cmdline {
+        cfg.cmdline = cmd;
+    }
+
+    let fb = SharedFramebuffer::new(cfg.width, cfg.height)?;
+    let input = SharedInput::new((cfg.width / 2) as u16, (cfg.height / 2) as u16, cfg.width, cfg.height);
+    let telemetry = VmTelemetry::new();
+
+    if headless {
+        if cfg.kernel_path.is_none() && cfg.max_frames == 0 {
+            cfg.max_frames = 120;
+        }
+        let vm = WhpxVm::create(&cfg, fb.clone(), input, telemetry)?;
+        let summary = vm.run()?;
+        let fps = if summary.elapsed_ms > 0 {
+            (summary.frames as f64) * 1000.0 / (summary.elapsed_ms as f64)
+        } else {
+            0.0
+        };
+        println!(
+            "\n--- WHPX Run Summary ---\n\
+             Exit reason : {}\n\
+             XApic / SMP : {} ({} vCPU)\n\
+             Frames      : {} ({}×{})\n\
+             Elapsed     : {} ms ({:.1} guest FPS)\n\
+             VM exits    : {} (PIO: {}, MMIO: {}, IRQs: {})",
+            summary.exit_reason,
+            summary.xapic_enabled,
+            summary.vcpus,
+            summary.frames,
+            cfg.width,
+            cfg.height,
+            summary.elapsed_ms,
+            fps,
+            summary.vm_exits,
+            summary.pio_exits,
+            summary.mmio_exits,
+            summary.irqs_injected
+        );
+        return Ok(());
+    }
+
+    // Interactive studio mode: WHPX VMM runs on worker threads while main thread
+    // drives the native Win32 + Direct3D 11 DXGI Flip-Model studio window.
+    let vm = WhpxVm::create(&cfg, fb.clone(), input.clone(), telemetry.clone())?;
+    let vm_ctrl = vm.control();
+    let vmm_telemetry = telemetry.clone();
+    let vmm_handle = std::thread::Builder::new()
+        .name("droidvm-whpx-vcpu0".into())
+        .spawn(move || vm.run())
+        .map_err(|e| format!("Failed to spawn WHPX vCPU thread: {e}"))?;
+
+    let display_res = display::run_window(fb, input, telemetry, vm_ctrl.clone(), &mode_label);
+    vmm_telemetry.stop_requested.store(true, Ordering::Release);
+    vm_ctrl.cancel_all();
+
+    match vmm_handle.join() {
+        Ok(Ok(summary)) => {
+            println!(
+                "DroidVM exited ({}): {} frames in {} ms ({} VM exits, {} IRQs, xapic={})",
+                summary.exit_reason,
+                summary.frames,
+                summary.elapsed_ms,
+                summary.vm_exits,
+                summary.irqs_injected,
+                summary.xapic_enabled
+            );
+        }
+        Ok(Err(e)) => eprintln!("WHPX worker error: {e}"),
+        Err(_) => eprintln!("WHPX worker thread panicked"),
+    }
+    display_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acpi::{RSDP_GPA, write_acpi_tables};
+    use crate::irq::IrqController;
+    use crate::memory::GuestMemory;
+    use crate::pc_devices::PcPlatform;
+    use crate::virtio::blk::VirtioBlk;
+    use crate::virtio::console::VirtioConsole;
+    use crate::virtio::gpu::VirtioGpu;
+    use crate::virtio::input::{KEY_HOME, VirtioInput, win32_vk_to_linux_key};
+    use crate::virtio::{
+        DEVICE_ID_BLK, DEVICE_ID_CONSOLE, DEVICE_ID_GPU, DEVICE_ID_INPUT, VIRTIO_MMIO_MAGIC,
+        VirtioMmio,
+    };
+
+    #[test]
+    fn virtio_mmio_magic_and_device_ids() {
+        let fb = SharedFramebuffer::new(64, 64).unwrap();
+        let tel = VmTelemetry::new();
+        let blk = VirtioMmio::new(VirtioBlk::empty(), 1);
+        let gpu = VirtioMmio::new(VirtioGpu::new(1280, 720, fb, tel), 2);
+        let input = VirtioMmio::new(VirtioInput::new(SharedInput::new(320, 240, 1280, 720)), 2);
+        let console = VirtioMmio::new(VirtioConsole::new(false), 2);
+
+        assert_eq!(blk.read(0x000), VIRTIO_MMIO_MAGIC);
+        assert_eq!(blk.read(0x004), 2);
+        assert_eq!(blk.read(0x008), DEVICE_ID_BLK);
+
+        assert_eq!(gpu.read(0x000), VIRTIO_MMIO_MAGIC);
+        assert_eq!(gpu.read(0x008), DEVICE_ID_GPU);
+        assert_eq!(gpu.read(0x108), 1); // num_scanouts = 1
+        assert_eq!(gpu.read(0x10C), 2); // num_capsets = 2 (gfxstream + virgl)
+
+        assert_eq!(input.read(0x000), VIRTIO_MMIO_MAGIC);
+        assert_eq!(input.read(0x008), DEVICE_ID_INPUT);
+        assert_eq!(input.read(0x100), (320u32) | (240u32 << 16));
+        assert_eq!(win32_vk_to_linux_key(0x24), Some(KEY_HOME));
+
+        assert_eq!(console.read(0x000), VIRTIO_MMIO_MAGIC);
+        assert_eq!(console.read(0x008), DEVICE_ID_CONSOLE);
+
+        let vsock = VirtioMmio::new(virtio::vsock::VirtioVsock::new(0, 960, 540), 3);
+        assert_eq!(vsock.read(0x000), VIRTIO_MMIO_MAGIC);
+        assert_eq!(vsock.read(0x008), virtio::DEVICE_ID_VSOCK);
+        assert_eq!(vsock.read(0x100), virtio::vsock::GUEST_CID as u32);
+    }
+
+    #[test]
+    fn acpi_tables_and_ioapic_routing_are_spec_valid() {
+        let mut mem = GuestMemory::new(2 * 1024 * 1024).unwrap();
+        let rsdp = write_acpi_tables(&mut mem, 4).unwrap();
+        assert_eq!(rsdp, RSDP_GPA);
+
+        let mut hdr = [0u8; 36];
+        mem.read_bytes(RSDP_GPA, &mut hdr).unwrap();
+        assert_eq!(&hdr[0..8], b"RSD PTR ");
+        assert_eq!(hdr[..20].iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+        assert_eq!(hdr.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+
+        let mut irq = IrqController::new();
+        // Program IOAPIC redirection entry for GSI 5 -> vector 0x35 on APIC 0 (unmasked).
+        irq.ioapic.write(0x00, 0x10 + 5 * 2);
+        irq.ioapic.write(0x10, 0x0000_0035);
+        irq.ioapic.write(0x00, 0x10 + 5 * 2 + 1);
+        irq.ioapic.write(0x10, 0x0000_0000);
+        let d = irq.resolve_gsi(5).expect("GSI 5 should route via IOAPIC");
+        assert_eq!(d.vector, 0x35);
+        assert_eq!(d.dest_apic_id, 0);
+    }
+
+    #[test]
+    fn virtio_gpu_2d_and_3d_command_ring_flushes_to_framebuffer() {
+        let fb = SharedFramebuffer::new(4, 4).unwrap();
+        let tel = VmTelemetry::new();
+        let mut gpu = VirtioGpu::new(4, 4, fb.clone(), tel.clone());
+        let mut mem = GuestMemory::new(64 * 1024).unwrap();
+
+        // Populate guest backing memory with a solid BGRA pixel (0x11, 0x22, 0x33, 0xFF).
+        let pixel_gpa = 0x4000u64;
+        let mut src = Vec::with_capacity(64);
+        for _ in 0..16 {
+            src.extend_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+        }
+        mem.write_bytes(pixel_gpa, &src).unwrap();
+
+        assert!(gpu.backend.create_resource_2d(1, 1, 4, 4));
+        assert!(gpu.backend.attach_backing(
+            1,
+            vec![gfxstream::BackingSegment {
+                gpa: pixel_gpa,
+                len: 64
+            }]
+        ));
+        assert!(gpu.backend.transfer_to_host_2d(1, 0, 0, 4, 4, 0, &mem));
+        assert!(gpu.backend.set_scanout(0, 1));
+        assert!(gpu.backend.flush_resource(1));
+        assert_eq!(tel.frames.load(Ordering::Relaxed), 1);
+        assert_eq!(&fb.pixels()[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+
+        // Exercise 3D context lifecycle & submit.
+        assert!(gpu.backend.ctx_create(7, 0, "gfxstream-vk".into()));
+        assert!(gpu.backend.create_resource_3d(2, 1, 4, 4));
+        assert!(gpu.backend.ctx_attach(7, 2));
+        assert!(gpu.backend.submit_3d(7, &[1, 2, 3, 4]));
+        assert_eq!(gpu.backend.submitted_3d_cmds, 1);
+    }
+
+    #[test]
+    fn pc_platform_pit_rtc_and_pci_stubs() {
+        let mut pc = PcPlatform::new();
+        assert!(pc.write_port(0x70, 0x0D));
+        assert_eq!(pc.read_port(0x71), Some(0x80));
+        assert!(pc.read_port(acpi::ACPI_PM_TIMER_PORT).is_some());
+        assert!(pc.write_port(0x64, 0xFE));
+        assert!(pc.reset_requested);
+
+        // Verify VirtIO-PCI Modern host bridge + device enumeration + BAR0 sizing.
+        let mut pci = pci::PciBus::new();
+        pci.add_device(Box::new(pci::VirtioPciDevice::new(
+            4,
+            13,
+            0x01_00_00,
+            1,
+            VirtioBlk::empty(),
+            false,
+        )));
+        // 00:00.0 -> Intel 8086:1237 host bridge
+        assert!(pci.write_port(0xCF8, 4, 0x8000_0000));
+        assert_eq!(pci.read_port(0xCFC, 4), Some(0x1237_8086));
+        // 00:04.0 -> VirtIO-BLK Modern (1AF4:1042)
+        assert!(pci.write_port(0xCF8, 4, 0x8000_2000));
+        assert_eq!(pci.read_port(0xCFC, 4), Some(0x1042_1AF4));
+        // BAR0 sizing probe at reg 0x10
+        assert!(pci.write_port(0xCF8, 4, 0x8000_2010));
+        assert!(pci.write_port(0xCFC, 4, 0xFFFF_FFFF));
+        assert_eq!(pci.read_port(0xCFC, 4), Some(0xFFFF_0004));
+    }
+
+    #[test]
+    fn keymapper_profile_roundtrip_and_presets() {
+        let fps = keymapper::KeymapProfile::preset("fps");
+        let text = fps.serialize();
+        let parsed = keymapper::KeymapProfile::parse("fps", &text);
+        assert_eq!(parsed.taps.len(), fps.taps.len());
+        assert!(parsed.mouse_look.enabled);
+        assert_eq!(keymapper::name_to_vk("SPACE"), Some(0x20));
+        assert_eq!(keymapper::name_to_vk("Q"), Some(0x51));
+
+        let moba = keymapper::KeymapProfile::preset("moba");
+        assert!(!moba.mouse_look.enabled);
+        assert!(moba.taps.iter().any(|t| t.name == "ult"));
+
+        // Verify dynamic multi-touch slot pool allocates 8 distinct slots (2..=9) without collision.
+        let mut pool = keymapper::TapSlotPool::new();
+        let s0 = pool.acquire(0).unwrap();
+        let s8 = pool.acquire(8).unwrap();
+        assert_ne!(s0, s8);
+        assert_eq!(pool.release(0), Some(s0));
+        assert_eq!(pool.acquire(9), Some(s0)); // freed slot cleanly reused
+        assert_eq!(pool.release_all().len(), 2);
+    }
+
+    #[test]
+    fn aosp_manifest_parser_extracts_android_14_and_15_x86_64() {
+        let sample = r#"
+        <remotePackage path="system-images;android-32;google_apis_playstore;x86_64">
+          <type-details><api-level>32</api-level><base-extension>true</base-extension><abi>x86_64</abi></type-details>
+          <display-name>Google Play Android 12L x86_64</display-name>
+          <archives>
+            <archive><complete><size>1500</size><url>x86_64-32_r04-linux.zip</url></complete><host-os>linux</host-os></archive>
+            <archive><complete><size>1500</size><url>x86_64-32_r04-windows.zip</url></complete><host-os>windows</host-os></archive>
+          </archives>
+        </remotePackage>
+        <remotePackage path="system-images;android-33-ext4;google_apis_playstore;x86_64">
+          <type-details><api-level>33</api-level><abi>x86_64</abi></type-details>
+          <archives><archive><complete><size>1600</size><url>x86_64-33_ext4.zip</url></complete></archive></archives>
+        </remotePackage>
+        <remotePackage path="system-images;android-34;default;x86_64">
+          <type-details><api-level>34</api-level><abi>x86_64</abi></type-details>
+          <display-name>Intel x86_64 Atom System Image</display-name>
+          <archives><archive><complete>
+            <size>1073741824</size>
+            <checksum type="sha1">abc123</checksum>
+            <url>x86_64-34_r14.zip</url>
+          </complete></archive></archives>
+        </remotePackage>
+        <remotePackage path="system-images;android-35;default;arm64-v8a">
+          <type-details><api-level>35</api-level><abi>arm64-v8a</abi></type-details>
+          <archives><archive><complete><size>999</size><url>arm64.zip</url></complete></archive></archives>
+        </remotePackage>
+        "#;
+        let list = images::parse_aosp_manifest(sample);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].api_level, 32);
+        assert_eq!(list[0].zip_filename, "x86_64-32_r04-windows.zip");
+        assert_eq!(list[1].api_level, 34);
+        assert_eq!(list[1].zip_filename, "x86_64-34_r14.zip");
+        assert_eq!(list[1].size_bytes, 1_073_741_824);
+    }
+
+    #[test]
+    fn whpx_hardware_executes_64bit_guest_with_winhvemulation_and_xapic() {
+        if !whpx::is_whpx_present().unwrap_or(false) {
+            return;
+        }
+        let cfg = VmConfig {
+            ram_mb: 32,
+            vcpus: 1,
+            width: 320,
+            height: 180,
+            max_frames: 10,
+            echo_serial: false,
+            ..Default::default()
+        };
+        let fb = SharedFramebuffer::new(cfg.width, cfg.height).unwrap();
+        let input = SharedInput::new(160, 90, cfg.width, cfg.height);
+        let telemetry = VmTelemetry::new();
+
+        let vm = WhpxVm::create(&cfg, fb.clone(), input, telemetry).unwrap();
+        assert!(vm.xapic_enabled(), "expected WHPX XApic emulation active");
+        let summary = vm.run().unwrap();
+
+        assert_eq!(summary.exit_reason, "guest_shutdown");
+        assert_eq!(summary.frames, 10);
+        assert!(summary.xapic_enabled);
+        assert!(
+            summary
+                .serial_output
+                .contains("[droidvm-guest] x86_64 WHPX Long Mode active")
+        );
+        assert!(summary.mmio_exits >= 11);
+        assert!(summary.pio_exits > 60);
+
+        let px_off = ((90 * 320 + 160) * 4) as usize;
+        let px = &fb.pixels()[px_off..px_off + 4];
+        assert_eq!(px, &[0x00, 0xC4, 0xF5, 0xFF], "crosshair pixel mismatch");
+    }
+}
