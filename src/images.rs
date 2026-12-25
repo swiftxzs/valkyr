@@ -925,12 +925,69 @@ pub fn download_and_extract(
     download_and_extract_with_progress(api_level, flavor, |_, _, _| {})
 }
 
+/// Canonical root folder for a downloaded Android image (`images/android-<api>-<slug>`).
+pub fn image_dir_for(api_level: u32, flavor: ImageFlavor) -> PathBuf {
+    images_root_dir().join(format!("android-{api_level}-{}", flavor.dir_slug()))
+}
+
+/// Recursively sum file sizes inside `path` without following symlinks/junctions.
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(rd) = fs::read_dir(path) {
+        for entry in rd.flatten() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+/// Delete an unused downloaded Android system image from disk (along with its SDK junction),
+/// returning the approximate number of bytes reclaimed.
+pub fn remove_installed_image(api_level: u32, flavor: ImageFlavor) -> Result<u64, String> {
+    let base = image_dir_for(api_level, flavor);
+    let sdk_link = valkyr_data_dir()
+        .join("sdk")
+        .join("system-images")
+        .join(format!("android-{api_level}"))
+        .join(flavor.sdk_tag())
+        .join("x86_64");
+
+    // Unlink SDK junction first (non-recursive `remove_dir` removes the junction point itself).
+    if fs::symlink_metadata(&sdk_link).is_ok() {
+        let _ = fs::remove_dir(&sdk_link);
+    }
+
+    if !base.exists() {
+        return Ok(0);
+    }
+    let freed = dir_size_bytes(&base);
+    fs::remove_dir_all(&base).map_err(|e| {
+        format!(
+            "Failed to remove Android image {} (make sure no emulator is using it): {e}",
+            base.display()
+        )
+    })?;
+    Ok(freed)
+}
+
 /// Locate an already-installed Android `x86_64` image for `flavor`.
 pub fn find_installed_image_flavor(
     api_level: u32,
     flavor: ImageFlavor,
 ) -> Option<InstalledAndroidImage> {
-    let base = images_root_dir().join(format!("android-{api_level}-{}", flavor.dir_slug()));
+    let base = image_dir_for(api_level, flavor);
     for cand in [base.clone(), base.join("x86_64")] {
         let kernel = cand.join("kernel-ranchu");
         let system_img = cand.join("system.img");

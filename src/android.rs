@@ -225,6 +225,29 @@ pub fn avd_name_for(api_level: u32, flavor: ImageFlavor, instance_slot: u32) -> 
     }
 }
 
+/// Remove a saved instance's AVD directory (`<avd_name>.avd`) and `.ini` descriptor,
+/// returning the approximate bytes freed.
+pub fn remove_avd_files(avd_name: &str) -> Result<u64, String> {
+    let avd_home = valkyr_data_dir().join("avd");
+    let avd_dir = avd_home.join(format!("{avd_name}.avd"));
+    let avd_ini = avd_home.join(format!("{avd_name}.ini"));
+    let mut freed = 0u64;
+    if avd_dir.exists() {
+        freed = freed.saturating_add(crate::images::dir_size_bytes(&avd_dir));
+        fs::remove_dir_all(&avd_dir).map_err(|e| {
+            format!(
+                "Failed to remove AVD {} (stop the instance first): {e}",
+                avd_dir.display()
+            )
+        })?;
+    }
+    if avd_ini.is_file() {
+        freed = freed.saturating_add(fs::metadata(&avd_ini).map(|m| m.len()).unwrap_or(0));
+        let _ = fs::remove_file(&avd_ini);
+    }
+    Ok(freed)
+}
+
 /// Provision a self-contained AVD folder in `%LOCALAPPDATA%\Valkyr\avd\`
 /// backed by `installed` (Google Play Store or Clean Google APIs + ARM64 `libndk_translation`)
 /// and build the official Google Android Emulator WHPX + Vulkan launch command.

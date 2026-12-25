@@ -54,6 +54,7 @@ fn print_help() {
            --probe                     Check WHPX, XApic, GPU/Vulkan/gfxstream, ADB, and Android images\n\
            --list-android              Fetch official Android 11–16 x86_64 image catalog (add --clean for No Play Store)\n\
            --download-android <30..36> Download & extract official Android 11–16 x86_64 image (use --clean for No Play Store)\n\
+           --remove-android <30..36>   Delete an unused downloaded Android 11–16 image to free disk space (use --clean for Clean ROM)\n\
            --install-gpu-runtime       Download official Windows WHPX + gfxstream Vulkan/ANGLE 3D runtime\n\
            --android <30..36>          Boot an installed Android 11–16 x86_64 image\n\
            --flavor <playstore|clean>  ROM flavor: 'playstore' (default) or 'clean' (google_apis, no Play Store + ARM64 + adb root)\n\
@@ -237,6 +238,7 @@ fn real_main() -> Result<(), String> {
     let mut vcpus_set = false;
     let mut adb_port_set = false;
     let mut download_api: Option<u32> = None;
+    let mut remove_api: Option<u32> = None;
     let mut boot_api: Option<u32> = None;
     let mut apk: Option<PathBuf> = None;
     let mut custom_cmdline: Option<String> = None;
@@ -319,8 +321,14 @@ fn real_main() -> Result<(), String> {
             "--download-android" => {
                 let v = args
                     .next()
-                    .ok_or("--download-android requires API level (34 or 35)")?;
+                    .ok_or("--download-android requires API level (30..36)")?;
                 download_api = Some(v.parse().map_err(|_| "invalid API level")?);
+            }
+            "--remove-android" => {
+                let v = args
+                    .next()
+                    .ok_or("--remove-android requires API level (30..36)")?;
+                remove_api = Some(v.parse().map_err(|_| "invalid API level")?);
             }
             "--android" => {
                 let v = args
@@ -440,6 +448,23 @@ fn real_main() -> Result<(), String> {
         println!(
             "Installed official Google Android Emulator (WHPX + Vulkan):\n  Binary : {}\n\nLaunch Android 14 Gaming Mode with:\n  valkyr --android 34 --gaming",
             exe.display()
+        );
+        return Ok(());
+    }
+
+    if let Some(api) = remove_api {
+        let flavor = selected_flavor;
+        if adb::find_running_emulator_for_api(api).is_some() {
+            return Err(format!(
+                "Cannot remove Android API {api} ({}) while an emulator for API {api} is running.",
+                flavor.short_label()
+            ));
+        }
+        let freed = images::remove_installed_image(api, flavor)?;
+        println!(
+            "Removed Android API {api} [{}] (freed {:.2} GiB).",
+            flavor.label(),
+            freed as f64 / (1024.0 * 1024.0 * 1024.0)
         );
         return Ok(());
     }
@@ -1316,6 +1341,63 @@ mod tests {
             android::avd_name_for(34, images::ImageFlavor::GoogleApis, 2),
             "valkyr_api34_clean_i2"
         );
+    }
+
+    #[test]
+    fn saved_instances_roundtrip_and_dir_size_helper() {
+        let sample = vec![
+            launcher::SavedInstance {
+                id: 1,
+                name: "Gaming A14".into(),
+                api_level: 34,
+                flavor: images::ImageFlavor::GoogleApis,
+                avd_slot: 1,
+                cpus: 6,
+                ram_gb: 8,
+                fps: 120,
+                resolution: launcher::ResolutionPreset::Fhd1080,
+                landscape: true,
+                quick_boot: true,
+                device_profile: android::DeviceProfile::RogPhone8,
+                input_mode: keymapper::InputMode::External,
+                keymap_choice: launcher::KeymapChoice::Fps,
+                hud_overlay: false,
+            },
+            launcher::SavedInstance {
+                id: 2,
+                name: "Alt Account".into(),
+                api_level: 34,
+                flavor: images::ImageFlavor::GoogleApis,
+                avd_slot: 2,
+                cpus: 4,
+                ram_gb: 4,
+                fps: 60,
+                resolution: launcher::ResolutionPreset::Hd720,
+                landscape: false,
+                quick_boot: false,
+                device_profile: android::DeviceProfile::Pixel8Pro,
+                input_mode: keymapper::InputMode::Manual,
+                keymap_choice: launcher::KeymapChoice::Runner,
+                hud_overlay: true,
+            },
+        ];
+        let text = launcher::serialize_instances(&sample);
+        let parsed = launcher::parse_instances(&text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "Gaming A14");
+        assert_eq!(parsed[0].flavor, images::ImageFlavor::GoogleApis);
+        assert_eq!(parsed[0].ram_gb, 8);
+        assert_eq!(parsed[1].avd_slot, 2);
+        assert!(!parsed[1].landscape);
+        assert!(parsed[1].hud_overlay);
+
+        let tmp = std::env::temp_dir().join(format!("valkyr_sz_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        std::fs::write(tmp.join("a.bin"), [1u8; 1024]).unwrap();
+        std::fs::write(tmp.join("sub").join("b.bin"), [2u8; 2048]).unwrap();
+        assert_eq!(images::dir_size_bytes(&tmp), 3072);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

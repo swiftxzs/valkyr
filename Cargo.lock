@@ -2537,7 +2537,7 @@ dependencies = [
 
 [[package]]
 name = "valkyr"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "eframe",
  "rfd",
