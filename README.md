@@ -5,7 +5,7 @@
 <h1 align="center">Valkyr — Pure-Rust Windows Android Emulator</h1>
 
 <p align="center">
-  <strong>Lightweight (~4 MB) native Rust Windows Android emulator powered by Google's official Android Emulator (WHPX + RTX Vulkan 1.4).</strong><br/>
+  <strong>Lightweight (~4 MB) native Rust Windows Android emulator powered by Google's official Android Emulator (WHPX + Hardware Vulkan).</strong><br/>
   Android 11–16 with Google Play Store + ARM64 (<code>libndk_translation</code>), <strong>1-Click Magisk Root / Unroot</strong>, <strong>built-in Auto-Updater &amp; resumable downloads</strong>, 60–240 FPS Vulkan rendering, live Portrait/Landscape rotation, Phone Model Spoofer, 1-click Gaming Debloat, External Keyboard connector, and interactive Keymap Studio.
 </p>
 
@@ -41,7 +41,7 @@
 | --- | --- | --- |
 | **Android Instances & Resumable Downloads** | Switch between **Android 11, 12L, 13, 14, 15, and 16** with **Google Play + ARM64** (`libndk_translation`, including 32-bit ARM on Android 11–13), stall-proof HTTP `Range` auto-resuming downloads with live MiB/s speed &amp; ETA, and Cancel/Resume support. Run **multiple Android windows simultaneously** on auto-assigned ports (`5554`, `5556`, ...), drag-and-drop `.apk` files straight onto the window to install, and persist all settings automatically in `settings.cfg`. | `Multi-Instance` · `Auto-Resume` |
 | **1-Click Magisk Root & Spoofer** | Built-in **1-click Magisk (`v31.1`) Root & lossless Unroot** for Android 11–16: automatically downloads official `Magisk.apk`, backs up `ramdisk.img.orig`, patches `ramdisk.img` (preserving Play Store, `libndk_translation`, and AVB `system.img`), installs Magisk Manager, and unlocks **`resetprop`** system-wide spoofing for flagship gaming phones (**ROG Phone 8 Pro**, **S24 Ultra**, **RedMagic 9 Pro**, **OnePlus 12**, **Pixel 8 Pro**). | `Magisk v31.1` · `1-Click Unroot` |
-| **Performance, Rotation & Hidden Console** | Tune `2–8` vCPUs, `2–8 GB` RAM, `720p–1080p`, **60 / 120 / 165 / 240 FPS**, live **Portrait / Landscape rotation (`F11`)**, and **Quick-Boot (~4s)**. Forces Windows High-Performance RTX GPU + P-core priority + Android Sustained Max Performance + 1-click reversible Gaming Debloat. Launches with **zero popup terminal/CMD window** while streaming emulator logs to a **live toggleable Console drawer** in the footer. | `Up to 240 FPS` · `Toggleable Console` |
+| **Performance, Rotation & Hidden Console** | Tune `2–8` vCPUs, `2–8 GB` RAM, `720p–1080p`, **60 / 120 / 165 / 240 FPS**, live **Portrait / Landscape rotation (`F11`)**, and **Quick-Boot (~4s)**. Forces Windows High-Performance discrete GPU + P-core priority + Android Sustained Max Performance + 1-click reversible Gaming Debloat. Launches with **zero popup terminal/CMD window** while streaming emulator logs to a **live toggleable Console drawer** in the footer. | `Up to 240 FPS` · `Toggleable Console` |
 | **3-Mode Input, FPS Lock, MOBA & Runner** | Switch live (`F8` or 1-click) between **`Joystick`** (`FPS`, `MOBA`, `Action`, and **`Runner`** flick-swipes for Subway Surfers), **`External KB`** (physical USB/BT hardware keyboard via Linux `EV_KEY`), and **`Manual`**. Includes **True FPS Cursor-Lock + Left-Click Fire (`~`)**, **MOBA Skill-Shot Aiming**, **click-through HUD (`F10`)**, and full **Keymap Studio** rebinding. | `FPS / MOBA / Runner` · `External KB` |
 | **Auto-Updater, About & Zero Bloat** | Built-in **GitHub Releases auto-updater** (checks on startup or on demand from the **About** tab, shows app version &amp; release notes, downloads and upgrades per-user MSI or portable `.exe` in-place with zero UAC prompt), `~2.4 MB` WiX 5 `.msi` installer, `windows_subsystem = "windows"` zero-console launch, and zero telemetry. | `Auto-Updater` · `~2.4 MB MSI` |
 
@@ -61,7 +61,7 @@
   <tr>
     <td width="50%" valign="top">
       <img src="docs/images/valkyr-hardware.png" alt="Valkyr Hardware & Engine diagnostics tab" />
-      <p align="center"><strong>Hardware &amp; Engine</strong> — Live WHPX, XApic, RTX Vulkan 1.4, and ADB diagnostics</p>
+      <p align="center"><strong>Hardware &amp; Engine</strong> — Live WHPX, XApic, Vulkan 1.4, and ADB diagnostics</p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/images/valkyr-about.png" alt="Valkyr About & Auto-Updater tab" />
@@ -103,7 +103,7 @@ cargo build --release
 # List official Android 11–16 Google Play + ARM64 images
 .\valkyr.exe --list-android
 
-# Download Android 14 Play Store + ARM64 and install the RTX Vulkan 3D runtime
+# Download Android 14 Play Store + ARM64 and install the Vulkan 3D runtime
 .\valkyr.exe --download-android 34
 .\valkyr.exe --install-gpu-runtime
 

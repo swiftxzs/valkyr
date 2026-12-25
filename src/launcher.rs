@@ -3626,7 +3626,7 @@ impl ValkyrLauncher {
                         );
                     });
                     ui.label(
-                        RichText::new("Pure-Rust Windows Android emulator · WHPX + RTX Vulkan 1.4")
+                        RichText::new("Pure-Rust Windows Android emulator · WHPX + Hardware Vulkan")
                             .font(body_font(12.5))
                             .color(TEXT_SECONDARY),
                     );

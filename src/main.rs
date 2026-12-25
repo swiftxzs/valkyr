@@ -39,7 +39,7 @@ use vmm::{SharedFramebuffer, VmConfig, VmTelemetry, WhpxVm, default_linux_cmdlin
 
 fn print_help() {
     println!(
-        "Valkyr v{} — Pure-Rust Windows WHPX + RTX Vulkan Android Emulator\n\
+        "Valkyr v{} — Pure-Rust Windows WHPX + Vulkan Android Emulator\n\
          \n\
          USAGE:\n\
            valkyr                      Open the Valkyr Android Emulator GUI\n\
@@ -55,7 +55,7 @@ fn print_help() {
            --download-android <30..36> Download & extract official Android 11–16 Google Play + ARM64 x86_64 image\n\
            --install-gpu-runtime       Download official Windows WHPX + gfxstream Vulkan/ANGLE 3D runtime\n\
            --android <30..36>          Boot an installed Android 11–16 Google Play + ARM64 x86_64 image\n\
-           --gpu-3d                    Use full RTX/Vulkan gfxstream 3D Home Screen runtime (with --android)\n\
+           --gpu-3d                    Use full Vulkan gfxstream 3D Home Screen runtime (with --android)\n\
            --gaming                    Gaming preset: Play Store + ARM64, 4 GB RAM, 6 vCPUs, 120 FPS, 1600×900, keymapper ON\n\
            --debloat                   Optimize a running Android instance for gaming (disables ~30 bloat apps + 0x animations)\n\
            --restore-bloat             Re-enable default Android apps & 1.0x animations on a running instance\n\
@@ -484,7 +484,7 @@ fn real_main() -> Result<(), String> {
             };
             let fps = fps_opt.unwrap_or(if gaming { 120 } else { 60 });
             println!(
-                "Launching Android API {api} [{}] via {:?} (WHPX {} vCPUs, {} MiB RAM, {} FPS, {}×{}, RTX/Vulkan host GPU)...",
+                "Launching Android API {api} [{}] via {:?} (WHPX {} vCPUs, {} MiB RAM, {} FPS, {}×{}, host Vulkan GPU)...",
                 flavor.label(),
                 ext.kind,
                 cpus,

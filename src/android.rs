@@ -1,7 +1,7 @@
 //! Official Google Android Emulator (`WHPX` + `gfxstream` Vulkan 1.4) orchestrator:
 //! - Managed Google Android Emulator runtime (`%LOCALAPPDATA%\Valkyr\gpu-runtime`)
 //! - Optional `crosvm.exe` or `qemu-system-x86_64.exe` on `PATH`
-//! - Automatic Windows High-Performance GPU (RTX/dGPU) preference + P-core priority tuning
+//! - Automatic Windows High-Performance discrete GPU preference + P-core priority tuning
 
 use crate::images::{
     ImageFlavor, InstalledAndroidImage, find_installed_gpu_runtime, valkyr_data_dir,
@@ -19,7 +19,7 @@ static GPU_PREF_SET: OnceLock<()> = OnceLock::new();
 
 /// Register `emulator.exe` and `qemu-system-x86_64.exe` in Windows 11's DirectX
 /// `UserGpuPreferences` with `GpuPreference=2;SwapEffectUpgradeEnable=1;` once per session
-/// off the UI thread so hybrid Optimus laptops ALWAYS render Android on the discrete RTX GPU!
+/// off the UI thread so hybrid laptops ALWAYS render Android on the discrete GPU!
 fn ensure_high_perf_gpu_preference(emulator_exe: &Path) {
     let exe_owned = emulator_exe.to_path_buf();
     GPU_PREF_SET.get_or_init(|| {
@@ -219,7 +219,7 @@ pub fn detect_external_vmm() -> Option<DetectedBackend> {
 
 /// Provision a self-contained AVD folder in `%LOCALAPPDATA%\Valkyr\avd\`
 /// backed by `installed` (Google Play Store + ARM64 `libndk_translation`)
-/// and build the official Google Android Emulator WHPX + RTX/Vulkan launch command.
+/// and build the official Google Android Emulator WHPX + Vulkan launch command.
 pub fn build_gfxstream_avd_command(
     emulator_exe: &Path,
     installed: &InstalledAndroidImage,
