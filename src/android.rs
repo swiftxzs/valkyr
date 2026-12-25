@@ -373,9 +373,14 @@ pub fn build_gfxstream_avd_command(
         5554
     };
 
+    // Finalize any staged Magisk ramdisk swap / unroot restore and check if a one-shot
+    // Cold Boot is needed so Quick-Boot snapshots don't skip the updated ramdisk.img.
+    let magisk_force_cold = crate::magisk::prepare_before_launch(&installed.dir);
+
     let mut cmd = Command::new(emulator_exe);
-    // Above-normal process priority keeps guest vCPUs scheduled on high-clock P-cores!
-    cmd.creation_flags(ABOVE_NORMAL_PRIORITY_CLASS)
+    // Above-normal process priority keeps guest vCPUs scheduled on high-clock P-cores,
+    // while CREATE_NO_WINDOW hides the raw terminal window (Valkyr streams it in its toggleable Console).
+    cmd.creation_flags(ABOVE_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW)
         .env("ANDROID_SDK_ROOT", &sdk_root)
         .env("ANDROID_HOME", &sdk_root)
         .env("ANDROID_AVD_HOME", &avd_home)
@@ -411,6 +416,9 @@ pub fn build_gfxstream_avd_command(
         ]);
     if opts.cold_boot {
         cmd.args(["-no-snapshot-load", "-no-snapshot-save"]);
+    } else if magisk_force_cold {
+        // Cold-boot once to load the updated ramdisk.img, then save a fresh Quick-Boot snapshot!
+        cmd.arg("-no-snapshot-load");
     }
     if opts.headless {
         cmd.args(["-no-window", "-no-audio"]);

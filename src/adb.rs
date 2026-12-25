@@ -206,11 +206,12 @@ fn run_gaming_profile(target: Option<&str>, debloat: bool) -> Result<GamingOptim
 }
 
 /// Wait up to `max_wait_secs` for an emulator ADB target to finish booting (`sys.boot_completed = 1`),
-/// respecting `stop` cancellation, then apply a shell command.
+/// respecting `stop` cancellation, then apply a shell command and optionally install a queued APK.
 pub fn run_after_boot(
     console_port: u16,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     shell_cmd: String,
+    apk_to_install: Option<PathBuf>,
 ) {
     let Some(adb_exe) = find_adb() else {
         return;
@@ -219,7 +220,7 @@ pub fn run_after_boot(
     std::thread::spawn(move || {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(90);
         while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
             if let Ok(out) = Command::new(&adb_exe)
                 .creation_flags(CREATE_NO_WINDOW)
@@ -232,6 +233,15 @@ pub fn run_after_boot(
                     .creation_flags(CREATE_NO_WINDOW)
                     .args(["-s", &serial, "shell", &shell_cmd])
                     .output();
+                if let Some(apk) = apk_to_install
+                    && apk.is_file()
+                {
+                    let _ = Command::new(&adb_exe)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args(["-s", &serial, "install", "-r"])
+                        .arg(&apk)
+                        .output();
+                }
                 return;
             }
             std::thread::sleep(Duration::from_millis(800));

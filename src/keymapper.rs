@@ -423,6 +423,7 @@ fn sync_android_hard_kb_setting(
         console_port,
         stop,
         format!("settings put secure show_ime_with_hard_keyboard {val}"),
+        None,
     );
 }
 

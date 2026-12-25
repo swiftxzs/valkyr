@@ -19,14 +19,16 @@ use crate::keymapper::{
     InputBridgeConfig, InputMode, KeymapProfile, TapBinding, load_or_create_profile, name_to_vk,
     save_profile, spawn_keymapper, vk_to_name,
 };
+use crate::magisk::{self, RootStatus};
 use crate::whpx;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
     Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Vec2,
 };
+use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -277,10 +279,13 @@ struct ValkyrLauncher {
     dragging: Option<DragTarget>,
     selected_tap: Option<usize>,
     awaiting_rebind: bool,
-    // Hardware probe & logs
+    // Hardware probe, logs & toggleable emulator console output
     hw: HardwareSnapshot,
     logs: Arc<Mutex<Vec<String>>>,
+    emu_console: Arc<Mutex<Vec<String>>>,
+    show_console: bool,
     opt_busy: Arc<AtomicBool>,
+    root_busy: Arc<AtomicBool>,
     // Native Win11 dark titlebar chrome & sidebar Valkyr crest texture
     dark_chrome_applied: bool,
     logo_tex: Option<egui::TextureHandle>,
@@ -343,7 +348,10 @@ impl ValkyrLauncher {
             awaiting_rebind: false,
             hw,
             logs: Arc::new(Mutex::new(init_logs)),
+            emu_console: Arc::new(Mutex::new(Vec::new())),
+            show_console: false,
             opt_busy: Arc::new(AtomicBool::new(false)),
+            root_busy: Arc::new(AtomicBool::new(false)),
             dark_chrome_applied: false,
             logo_tex: None,
         };
@@ -589,6 +597,114 @@ impl ValkyrLauncher {
         });
     }
 
+    fn start_magisk_root(&mut self) {
+        if self.root_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(installed) = find_installed_image_flavor(self.selected_api, self.selected_flavor)
+        else {
+            self.root_busy.store(false, Ordering::Release);
+            self.log("Download the selected Android image before rooting.");
+            return;
+        };
+        let running_serial = self
+            .instances
+            .iter()
+            .find(|i| i.api_level == self.selected_api)
+            .or_else(|| self.instances.first())
+            .map(|i| format!("emulator-{}", i.console_port));
+        let api = self.selected_api;
+        let dl_arc = self.download.clone();
+        let logs = self.logs.clone();
+        let busy = self.root_busy.clone();
+        {
+            let mut st = dl_arc.lock().unwrap();
+            st.active = true;
+            st.label = format!("Magisk {} · Android {}", magisk::MAGISK_VERSION, api_to_android_ver(api));
+            st.phase = "Preparing Magisk patch...".into();
+            st.done_bytes = 0;
+            st.total_bytes = 1;
+            st.error = None;
+        }
+        self.log(format!(
+            "Starting 1-click Magisk {} root for Android {}...",
+            magisk::MAGISK_VERSION,
+            api_to_android_ver(api)
+        ));
+
+        std::thread::spawn(move || {
+            let res = magisk::root_image_with_magisk(
+                &installed,
+                api,
+                running_serial.as_deref(),
+                |phase, done, total| {
+                    if let Ok(mut st) = dl_arc.lock() {
+                        st.phase = phase.to_string();
+                        st.done_bytes = done;
+                        st.total_bytes = total.max(1);
+                    }
+                },
+            );
+            {
+                let mut st = dl_arc.lock().unwrap();
+                st.active = false;
+                match res {
+                    Ok(msg) => {
+                        st.phase = "Rooted".into();
+                        if let Ok(mut g) = logs.lock() {
+                            g.push(msg);
+                        }
+                    }
+                    Err(e) => {
+                        st.error = Some(e.clone());
+                        if let Ok(mut g) = logs.lock() {
+                            g.push(format!("Magisk root failed: {e}"));
+                        }
+                    }
+                }
+            }
+            busy.store(false, Ordering::Release);
+        });
+    }
+
+    fn start_magisk_unroot(&mut self) {
+        if self.root_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(installed) = find_installed_image_flavor(self.selected_api, self.selected_flavor)
+        else {
+            self.root_busy.store(false, Ordering::Release);
+            return;
+        };
+        let running_serial = self
+            .instances
+            .iter()
+            .find(|i| i.api_level == self.selected_api)
+            .or_else(|| self.instances.first())
+            .map(|i| format!("emulator-{}", i.console_port));
+        let logs = self.logs.clone();
+        let busy = self.root_busy.clone();
+        self.log(format!(
+            "Restoring stock unrooted ramdisk for Android {}...",
+            api_to_android_ver(self.selected_api)
+        ));
+        std::thread::spawn(move || {
+            match magisk::unroot_image(&installed, running_serial.as_deref()) {
+                Ok(msg) => {
+                    if let Ok(mut g) = logs.lock() {
+                        g.push(msg);
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = logs.lock() {
+                        g.push(format!("Unroot failed: {e}"));
+                    }
+                }
+            }
+            busy.store(false, Ordering::Release);
+        });
+    }
+
     fn rotate_running(&mut self, port: Option<u16>, new_landscape: bool) {
         self.landscape = new_landscape;
         self.save_settings();
@@ -679,9 +795,41 @@ impl ValkyrLauncher {
             }
         };
 
+        // Pipe emulator stdout/stderr into Valkyr's toggleable Console drawer (zero popup cmd window!).
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
         match cmd.spawn() {
-            Ok(child) => {
+            Ok(mut child) => {
                 let emu_pid = child.id();
+                if let Some(stdout) = child.stdout.take() {
+                    let buf = self.emu_console.clone();
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                            if let Ok(mut g) = buf.lock() {
+                                g.push(format!("[#{slot}] {line}"));
+                                if g.len() > 500 {
+                                    let excess = g.len() - 500;
+                                    g.drain(..excess);
+                                }
+                            }
+                        }
+                    });
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    let buf = self.emu_console.clone();
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                            if let Ok(mut g) = buf.lock() {
+                                g.push(format!("[#{slot}] {line}"));
+                                if g.len() > 500 {
+                                    let excess = g.len() - 500;
+                                    g.drain(..excess);
+                                }
+                            }
+                        }
+                    });
+                }
+
                 let km_stop = Arc::new(AtomicBool::new(false));
                 let km_reload = Arc::new(AtomicBool::new(false));
                 let km_swap = Arc::new(Mutex::new(None));
@@ -690,8 +838,15 @@ impl ValkyrLauncher {
                 self.live_hud_enabled
                     .store(self.hud_overlay, Ordering::Release);
 
-                // Apply spoofed phone name + Android 14 Sustained Max Performance + refresh rate unlock!
+                // Apply spoofed phone name + Sustained Max Performance + refresh rate unlock!
+                // If rooted with Magisk, also apply true system-wide `resetprop` phone spoofing.
                 let fps_target = self.fps;
+                let dp = self.device_profile;
+                let pending_magisk_apk = if magisk::take_pending_apk_install(&installed.dir) {
+                    Some(magisk::magisk_apk_path())
+                } else {
+                    None
+                };
                 adb::run_after_boot(
                     actual_port,
                     km_stop.clone(),
@@ -700,9 +855,17 @@ impl ValkyrLauncher {
                          cmd power set-fixed-performance-mode-enabled true; \
                          settings put system peak_refresh_rate {fps_target}.0; \
                          settings put system min_refresh_rate {fps_target}.0; \
-                         settings put global animator_duration_scale 0",
-                        self.device_profile.friendly_name()
+                         settings put global animator_duration_scale 0; \
+                         if command -v su >/dev/null 2>&1; then \
+                           su -c \"resetprop ro.product.model '{}' && resetprop ro.product.manufacturer '{}' && resetprop ro.product.brand '{}' && resetprop ro.product.device '{}'\"; \
+                         fi",
+                        dp.friendly_name(),
+                        dp.model(),
+                        dp.manufacturer(),
+                        dp.brand(),
+                        dp.device_code(),
                     ),
+                    pending_magisk_apk,
                 );
 
                 let km_handle = match load_or_create_profile(self.keymap_choice.slug()) {
@@ -1501,10 +1664,12 @@ impl eframe::App for ValkyrLauncher {
                 });
             });
 
-        // --- Bottom Telemetry & Activity Strip ---
+        // --- Bottom Telemetry, Activity & Toggleable Emulator Console ---
+        let console_lines = self.emu_console.lock().map(|g| g.len()).unwrap_or(0);
+        let footer_h = if self.show_console { 228.0 } else { 78.0 };
         egui::TopBottomPanel::bottom("valkyr_footer")
             .resizable(false)
-            .exact_height(78.0)
+            .exact_height(footer_h)
             .frame(
                 Frame::NONE
                     .fill(bg_footer())
@@ -1529,6 +1694,50 @@ impl eframe::App for ValkyrLauncher {
                             .font(bold_font(11.5))
                             .color(TEXT_SECONDARY),
                     );
+                    ui.add_space(10.0);
+                    let con_lbl = if self.show_console {
+                        "Hide Console".to_string()
+                    } else if console_lines > 0 {
+                        format!("Console ({console_lines})")
+                    } else {
+                        "Console".to_string()
+                    };
+                    let con_btn = ui.add(
+                        egui::Button::new(
+                            RichText::new(con_lbl)
+                                .font(mono_font(10.5))
+                                .color(if self.show_console { ACCENT } else { TEXT_SECONDARY }),
+                        )
+                        .fill(if self.show_console { ACCENT_TINT } else { bg_surface_2() })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if self.show_console { ACCENT_BORDER } else { border_control() },
+                        ))
+                        .corner_radius(CornerRadius::same(4)),
+                    );
+                    if con_btn.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if con_btn.clicked() {
+                        self.show_console = !self.show_console;
+                    }
+                    if self.show_console {
+                        let clr_btn = ui.add(
+                            egui::Button::new(
+                                RichText::new("Clear")
+                                    .font(mono_font(10.5))
+                                    .color(TEXT_MUTED),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0_f32, border_hairline()))
+                            .corner_radius(CornerRadius::same(4)),
+                        );
+                        if clr_btn.clicked()
+                            && let Ok(mut g) = self.emu_console.lock()
+                        {
+                            g.clear();
+                        }
+                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1553,19 +1762,53 @@ impl eframe::App for ValkyrLauncher {
                     });
                 });
                 ui.add_space(5.0);
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if let Ok(logs) = self.logs.lock() {
-                            for line in logs.iter().rev().take(3).rev() {
-                                ui.label(
-                                    RichText::new(line)
-                                        .font(mono_font(11.5))
-                                        .color(TEXT_SECONDARY),
-                                );
+                if self.show_console {
+                    Frame::NONE
+                        .fill(bg_app())
+                        .stroke(Stroke::new(1.0_f32, border_hairline()))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .id_salt("emu_console_scroll")
+                                .stick_to_bottom(true)
+                                .max_height(168.0)
+                                .show(ui, |ui| {
+                                    if let Ok(lines) = self.emu_console.lock() {
+                                        if lines.is_empty() {
+                                            ui.label(
+                                                RichText::new("Emulator terminal is hidden by default — launch Android to stream live output here.")
+                                                    .font(mono_font(11.0))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        } else {
+                                            for line in lines.iter() {
+                                                ui.label(
+                                                    RichText::new(line)
+                                                        .font(mono_font(11.0))
+                                                        .color(TEXT_SECONDARY),
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if let Ok(logs) = self.logs.lock() {
+                                for line in logs.iter().rev().take(3).rev() {
+                                    ui.label(
+                                        RichText::new(line)
+                                            .font(mono_font(11.5))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                }
                             }
-                        }
-                    });
+                        });
+                }
             });
 
         // --- Main Content Surface ---
@@ -1698,8 +1941,13 @@ impl ValkyrLauncher {
         ui.add_space(12.0);
 
         // --- Primary Instance Action Surface + Multi-Instance Manager ---
-        let is_installed =
-            find_installed_image_flavor(self.selected_api, self.selected_flavor).is_some();
+        let installed_img = find_installed_image_flavor(self.selected_api, self.selected_flavor);
+        let is_installed = installed_img.is_some();
+        let root_state = installed_img
+            .as_ref()
+            .map(|img| magisk::root_status(&img.dir))
+            .unwrap_or(RootStatus::Stock);
+        let root_active = self.root_busy.load(Ordering::Acquire);
         let running_count = self.instances.len();
         let (w, h) = self.resolution.dims(self.landscape);
 
@@ -1729,6 +1977,29 @@ impl ValkyrLauncher {
                         SEMANTIC_AMBER_TINT,
                         SEMANTIC_AMBER,
                     );
+                }
+                match root_state {
+                    RootStatus::Rooted => {
+                        ui.add_space(6.0);
+                        status_badge(
+                            ui,
+                            &format!("Magisk {}", magisk::MAGISK_VERSION),
+                            ACCENT,
+                            ACCENT_TINT,
+                            ACCENT,
+                        );
+                    }
+                    RootStatus::PendingRestart => {
+                        ui.add_space(6.0);
+                        status_badge(
+                            ui,
+                            "Magisk · Restart Required",
+                            SEMANTIC_AMBER,
+                            SEMANTIC_AMBER_TINT,
+                            SEMANTIC_AMBER,
+                        );
+                    }
+                    RootStatus::Stock => {}
                 }
             });
             ui.add_space(5.0);
@@ -1785,6 +2056,29 @@ impl ValkyrLauncher {
                     {
                         let next = !self.landscape;
                         self.rotate_running(None, next);
+                    }
+                    if root_state == RootStatus::Stock {
+                        if action_button(
+                            ui,
+                            Some(IconKind::Hardware),
+                            if root_active { "Rooting..." } else { "Root (Magisk)" },
+                            BtnStyle::Secondary,
+                            !root_active && !dl_active,
+                        )
+                        .clicked()
+                        {
+                            self.start_magisk_root();
+                        }
+                    } else if action_button(
+                        ui,
+                        Some(IconKind::Reset),
+                        if root_active { "Restoring..." } else { "Unroot" },
+                        BtnStyle::Ghost,
+                        !root_active && !dl_active,
+                    )
+                    .clicked()
+                    {
+                        self.start_magisk_unroot();
                     }
                     if action_button(ui, Some(IconKind::Terminal), "ADB Shell", BtnStyle::Ghost, true)
                         .clicked()

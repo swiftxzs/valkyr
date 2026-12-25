@@ -725,6 +725,17 @@ fn winhttp_get_string(host: &str, path: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|e| format!("Invalid UTF-8 manifest: {e}"))
 }
 
+/// Public zero-dependency HTTPS file downloader (reused for system images, runtime, and Magisk APK).
+pub fn download_https_to_file<F: FnMut(u64, u64)>(
+    host: &str,
+    path: &str,
+    dest: &Path,
+    expected_bytes: u64,
+    on_bytes: F,
+) -> Result<(), String> {
+    winhttp_download_file_cb(host, path, dest, expected_bytes, on_bytes)
+}
+
 fn winhttp_download_file_cb<F: FnMut(u64, u64)>(
     host: &str,
     path: &str,

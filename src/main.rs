@@ -21,6 +21,7 @@ mod images;
 mod irq;
 mod keymapper;
 mod launcher;
+mod magisk;
 mod memory;
 mod overlay;
 mod pc_devices;
@@ -55,6 +56,8 @@ fn print_help() {
            --gaming                    Gaming preset: Play Store + ARM64, 4 GB RAM, 6 vCPUs, 120 FPS, 1600×900, keymapper ON\n\
            --debloat                   Optimize a running Android instance for gaming (disables ~30 bloat apps + 0x animations)\n\
            --restore-bloat             Re-enable default Android apps & 1.0x animations on a running instance\n\
+           --root-magisk <30..36>      1-click Magisk v31.1 root for an installed Android 11–16 image (reversible)\n\
+           --unroot <30..36>           Restore stock unrooted ramdisk.img for an installed Android 11–16 image\n\
            --fps <60|120>              Display VSync refresh rate for --android --gpu-3d (default: 120 in gaming, 60 otherwise)\n\
            --cold-boot                 Skip Quick-Boot snapshot load/save for a clean cold boot\n\
            --device <rog8|s24u|redmagic9|oneplus12|pixel8>  Phone model spoof profile (default: rog8)\n\
@@ -156,6 +159,8 @@ fn real_main() -> Result<(), String> {
     let mut cold_boot = false;
     let mut do_debloat = false;
     let mut do_restore_bloat = false;
+    let mut root_magisk_api: Option<u32> = None;
+    let mut unroot_api: Option<u32> = None;
     let mut fps_opt: Option<u32> = None;
     let mut device_profile = android::DeviceProfile::RogPhone8;
     let mut input_mode_opt: Option<keymapper::InputMode> = None;
@@ -186,6 +191,18 @@ fn real_main() -> Result<(), String> {
             "--cold-boot" => cold_boot = true,
             "--debloat" => do_debloat = true,
             "--restore-bloat" => do_restore_bloat = true,
+            "--root-magisk" => {
+                let v = args
+                    .next()
+                    .ok_or("--root-magisk requires API level (30..36)")?;
+                root_magisk_api = Some(v.parse().map_err(|_| "invalid API level")?);
+            }
+            "--unroot" => {
+                let v = args
+                    .next()
+                    .ok_or("--unroot requires API level (30..36)")?;
+                unroot_api = Some(v.parse().map_err(|_| "invalid API level")?);
+            }
             "--fps" => {
                 let v = args.next().ok_or("--fps requires a number (e.g. 60 or 120)")?;
                 fps_opt = Some(v.parse().map_err(|_| "invalid --fps value")?);
@@ -355,6 +372,26 @@ fn real_main() -> Result<(), String> {
             "Restored {}/{} default Android packages and 1.0x UI animations.",
             rep.modified_count, rep.total_checked
         );
+        return Ok(());
+    }
+
+    if let Some(api) = root_magisk_api {
+        let installed = images::find_installed_image(api).ok_or_else(|| {
+            format!("Android API {api} is not downloaded yet. Run: valkyr --download-android {api}")
+        })?;
+        let msg = magisk::root_image_with_magisk(&installed, api, None, |phase, _, _| {
+            println!("  {phase}");
+        })?;
+        println!("{msg}");
+        return Ok(());
+    }
+
+    if let Some(api) = unroot_api {
+        let installed = images::find_installed_image(api).ok_or_else(|| {
+            format!("Android API {api} is not downloaded yet.")
+        })?;
+        let msg = magisk::unroot_image(&installed, None)?;
+        println!("{msg}");
         return Ok(());
     }
 
