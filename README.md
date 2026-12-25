@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/images/valkyr-logo.png" width="112" height="112" alt="Valkyr — Pure-Rust Windows Android Gaming Emulator" />
+  <img src="docs/images/valkyr-logo.png" width="112" height="112" alt="Valkyr — Pure-Rust Windows Android Emulator" />
 </p>
 
-<h1 align="center">Valkyr — Pure-Rust Windows Android Gaming Emulator</h1>
+<h1 align="center">Valkyr — Pure-Rust Windows Android Emulator</h1>
 
 <p align="center">
-  <strong>Lightweight (~4 MB) native Rust Android gaming studio powered by Google's official Android Emulator (WHPX + RTX Vulkan 1.4).</strong><br/>
-  Android 11–16 with Google Play Store + ARM64 (<code>libndk_translation</code>), <strong>1-Click Magisk Root / Unroot</strong>, 60–240 FPS Vulkan rendering, live Portrait/Landscape rotation, Phone Model Spoofer, 1-click Gaming Debloat, External Keyboard connector, and interactive Keymap Studio.
+  <strong>Lightweight (~4 MB) native Rust Windows Android emulator powered by Google's official Android Emulator (WHPX + RTX Vulkan 1.4).</strong><br/>
+  Android 11–16 with Google Play Store + ARM64 (<code>libndk_translation</code>), <strong>1-Click Magisk Root / Unroot</strong>, <strong>built-in Auto-Updater &amp; resumable downloads</strong>, 60–240 FPS Vulkan rendering, live Portrait/Landscape rotation, Phone Model Spoofer, 1-click Gaming Debloat, External Keyboard connector, and interactive Keymap Studio.
 </p>
 
 <p align="center">
@@ -27,9 +27,9 @@
   <a href="#documentation">Docs</a>
 </p>
 
-![Schematic showcase of Valkyr: Google Android Emulator (WHPX + RTX Vulkan 1.4) up to 240 FPS, 3-mode input studio (Joystick, External Keyboard, Runner Swipe), and Phone Model Spoofer + Multi-Instance manager](docs/images/valkyr-showcase.svg)
+![Schematic showcase of Valkyr: Google Android Emulator (WHPX + RTX Vulkan 1.4) up to 240 FPS, 3-mode input controls (Joystick, External Keyboard, Runner Swipe), and Phone Model Spoofer + Multi-Instance manager](docs/images/valkyr-showcase.svg)
 
-**Valkyr** is a single-binary (~4 MB) native Rust Windows Android gaming studio with **no Electron, no bundled browser, and zero telemetry**. It pairs a fast `egui` launcher with **Google's official Android Emulator (`WHPX` + `gfxstream` Vulkan 1.4)** running unmodified Android 11–16 Google Play Store + ARM64 images — automatically forcing NVIDIA/discrete High-Performance GPU selection, P-core process priority, stripped idle peripherals, 1024 MB ART heap, and 60/120/165/240 Hz fixed performance mode.
+**Valkyr** is a single-binary (~4 MB) native Rust Windows Android emulator with **no Electron, no bundled browser, and zero telemetry**. It pairs a fast `egui` launcher with **Google's official Android Emulator (`WHPX` + `gfxstream` Vulkan 1.4)** running unmodified Android 11–16 Google Play Store + ARM64 images — automatically forcing NVIDIA/discrete High-Performance GPU selection, P-core process priority, stripped idle peripherals, 1024 MB ART heap, and 60/120/165/240 Hz fixed performance mode.
 
 ## What you can do
 
@@ -37,11 +37,11 @@
 
 | Area | Key Capabilities | Highlights |
 | --- | --- | --- |
-| **Android Instances & Multi-Instance** | Switch between **Android 11, 12L, 13, 14, 15, and 16** with **Google Play + ARM64** (`libndk_translation`, including 32-bit ARM on Android 11–13) and live download progress bars. Run **multiple Android windows simultaneously** on auto-assigned ports (`5554`, `5556`, ...), drag-and-drop `.apk` files straight onto the window to install, and persist all settings automatically in `settings.cfg`. | `Multi-Instance` · `APK Drag-Drop` |
+| **Android Instances & Resumable Downloads** | Switch between **Android 11, 12L, 13, 14, 15, and 16** with **Google Play + ARM64** (`libndk_translation`, including 32-bit ARM on Android 11–13), stall-proof HTTP `Range` auto-resuming downloads with live MiB/s speed &amp; ETA, and Cancel/Resume support. Run **multiple Android windows simultaneously** on auto-assigned ports (`5554`, `5556`, ...), drag-and-drop `.apk` files straight onto the window to install, and persist all settings automatically in `settings.cfg`. | `Multi-Instance` · `Auto-Resume` |
 | **1-Click Magisk Root & Spoofer** | Built-in **1-click Magisk (`v31.1`) Root & lossless Unroot** for Android 11–16: automatically downloads official `Magisk.apk`, backs up `ramdisk.img.orig`, patches `ramdisk.img` (preserving Play Store, `libndk_translation`, and AVB `system.img`), installs Magisk Manager, and unlocks **`resetprop`** system-wide spoofing for flagship gaming phones (**ROG Phone 8 Pro**, **S24 Ultra**, **RedMagic 9 Pro**, **OnePlus 12**, **Pixel 8 Pro**). | `Magisk v31.1` · `1-Click Unroot` |
 | **Performance, Rotation & Hidden Console** | Tune `2–8` vCPUs, `2–8 GB` RAM, `720p–1080p`, **60 / 120 / 165 / 240 FPS**, live **Portrait / Landscape rotation (`F11`)**, and **Quick-Boot (~4s)**. Forces Windows High-Performance RTX GPU + P-core priority + Android Sustained Max Performance + 1-click reversible Gaming Debloat. Launches with **zero popup terminal/CMD window** while streaming emulator logs to a **live toggleable Console drawer** in the footer. | `Up to 240 FPS` · `Toggleable Console` |
 | **3-Mode Input, FPS Lock, MOBA & Runner** | Switch live (`F8` or 1-click) between **`Joystick`** (`FPS`, `MOBA`, `Action`, and **`Runner`** flick-swipes for Subway Surfers), **`External KB`** (physical USB/BT hardware keyboard via Linux `EV_KEY`), and **`Manual`**. Includes **True FPS Cursor-Lock + Left-Click Fire (`~`)**, **MOBA Skill-Shot Aiming**, **click-through HUD (`F10`)**, and full **Keymap Studio** rebinding. | `FPS / MOBA / Runner` · `External KB` |
-| **Windows x64 MSI & Zero Bloat** | Per-user WiX 5 `.msi` installer (`~2.4 MB`, zero UAC prompt, Start Menu & Desktop shortcuts, `PATH` integration), `windows_subsystem = "windows"` zero-console GUI launch, silent background ADB/extractor subprocesses, and automatic legacy data migration. | `~2.4 MB MSI` · `Zero Telemetry` |
+| **Auto-Updater, About & Zero Bloat** | Built-in **GitHub Releases auto-updater** (checks on startup or on demand from the **About** tab, shows app version &amp; release notes, downloads and upgrades per-user MSI or portable `.exe` in-place with zero UAC prompt), `~2.4 MB` WiX 5 `.msi` installer, `windows_subsystem = "windows"` zero-console launch, and zero telemetry. | `Auto-Updater` · `~2.4 MB MSI` |
 
 ## Screenshots
 
@@ -74,7 +74,7 @@
 - Vulkan-capable GPU (verified on **NVIDIA GeForce RTX 5070 Laptop GPU · Vulkan 1.4.357**)
 
 ### Quick start (Windows Installer or Portable)
-1. Download **[`Valkyr-0.4.5.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB per-user Windows installer — no UAC needed, adds Start Menu & Desktop shortcuts + `PATH`) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
+1. Download **[`Valkyr-0.4.6.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB per-user Windows installer — no UAC needed, adds Start Menu & Desktop shortcuts + `PATH`) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
 2. Open **Valkyr** from the Start Menu or Desktop shortcut (zero console window flash).
 3. Click **Install 3D Runtime** (one-time) and **Download** on **Android 14 · Google Play + ARM64** (recommended) or **Android 11 / 12L** (lowest RAM + 32-bit ARM support).
 4. Click **Launch Android** — use **Gaming Debloat** for smoother frame pacing, **Root (Magisk)** for 1-click Magisk v31.1 root + Zygisk + `resetprop` spoofing, or click **Console** in the footer to toggle live emulator logs.
@@ -152,7 +152,8 @@ cargo build --release
 
 | File | Responsibility |
 | --- | --- |
-| `src/launcher.rs` | Native Rust `egui`/`eframe` studio UI, Android 11–16 Play Store + ARM64 switcher, download progress, direct-manipulation Keymap Studio, APK installer |
+| `src/launcher.rs` | Native Rust `egui`/`eframe` emulator UI, Android 11–16 Play Store + ARM64 switcher, resumable download progress, direct-manipulation Keymap Studio, About &amp; auto-updater UI, APK installer |
+| `src/updater.rs` | Zero-dependency GitHub Releases auto-updater (semver check, release notes, MSI `/passive` &amp; portable `.exe` in-place self-upgrade) |
 | `src/overlay.rs` | Transparent click-through Win32 `WS_EX_LAYERED \| WS_EX_TRANSPARENT` per-pixel alpha in-game HUD (`F10` toggle) |
 | `src/keymapper.rs` | 125 Hz 10-finger multi-touch + FPS Cursor-Lock (`~`, LMB Fire, RMB Aim) + MOBA directional skill-shot aiming + External Keyboard Connector (`EV_KEY`) + PID-isolated focus |
 | `src/magisk.rs` | 1-click official Magisk `v31.1` `ramdisk.img` patcher (online via ADB or offline via WSL), stock `ramdisk.img.orig` backup/Unroot, auto Magisk Manager APK install & `resetprop` spoofing |

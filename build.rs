@@ -4,7 +4,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/valkyr.ico");
         res.set("ProductName", "Valkyr");
-        res.set("FileDescription", "Valkyr — Pure-Rust Android Gaming Emulator");
+        res.set("FileDescription", "Valkyr — Pure-Rust Windows Android Emulator");
         res.set("LegalCopyright", "Copyright (c) 2026 swiftxzs");
         if let Err(e) = res.compile() {
             println!("cargo:warning=winresource icon embed skipped: {e}");

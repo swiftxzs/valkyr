@@ -1,17 +1,19 @@
 //! Official Google Play Store + ARM64 (`libndk_translation`) Android 11–16 `x86_64`
 //! system image catalog, WinHTTP downloader (zero extra crates), and local extractor.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+    WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows_core::PCWSTR;
@@ -301,8 +303,9 @@ pub fn parse_gpu_runtime_manifest(xml: &str) -> Option<GpuRuntimePackage> {
 }
 
 /// Download & extract Google's official Windows x64 WHPX + `gfxstream` / Vulkan 3D runtime
-/// with progress reporting for the GUI launcher.
-pub fn install_gpu_runtime_with_progress<F: FnMut(u64, u64, &str)>(
+/// with progress reporting and optional cancellation for the GUI launcher.
+pub fn install_gpu_runtime_cancellable<F: FnMut(u64, u64, &str)>(
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<PathBuf, String> {
     if let Some(existing) = find_installed_gpu_runtime() {
@@ -323,9 +326,21 @@ pub fn install_gpu_runtime_with_progress<F: FnMut(u64, u64, &str)>(
         zip_path.display()
     );
     let url_path = format!("{TOOLS_BASE_PATH}{}", pkg.zip_filename);
-    winhttp_download_file_cb(REPO_HOST, &url_path, &zip_path, pkg.size_bytes, |done, total| {
-        on_progress(done, total, "Downloading Google Android Emulator...");
-    })?;
+    download_https_to_file_resumable(
+        REPO_HOST,
+        &url_path,
+        &zip_path,
+        pkg.size_bytes,
+        &[],
+        cancel,
+        |done, total, status| {
+            on_progress(
+                done,
+                total,
+                status.unwrap_or("Downloading Google Android Emulator..."),
+            );
+        },
+    )?;
 
     on_progress(
         pkg.size_bytes,
@@ -344,6 +359,12 @@ pub fn install_gpu_runtime_with_progress<F: FnMut(u64, u64, &str)>(
             dest_dir.display()
         )
     })
+}
+
+pub fn install_gpu_runtime_with_progress<F: FnMut(u64, u64, &str)>(
+    on_progress: F,
+) -> Result<PathBuf, String> {
+    install_gpu_runtime_cancellable(None, on_progress)
 }
 
 pub fn install_gpu_runtime() -> Result<PathBuf, String> {
@@ -538,11 +559,13 @@ try {
     Ok(())
 }
 
-/// Download and unpack an official `x86_64` image for `api_level` (34–36) and `flavor`,
-/// reporting `(downloaded_bytes, total_bytes, phase)` to `on_progress`.
-pub fn download_and_extract_with_progress<F: FnMut(u64, u64, &str)>(
+/// Download and unpack an official `x86_64` image for `api_level` (30–36) and `flavor`,
+/// reporting `(downloaded_bytes, total_bytes, phase)` to `on_progress` with optional cancellation
+/// and automatic HTTP Range resume on network stalls/drops.
+pub fn download_and_extract_cancellable<F: FnMut(u64, u64, &str)>(
     api_level: u32,
     flavor: ImageFlavor,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<InstalledAndroidImage, String> {
     on_progress(0, 1, "Fetching Google catalog...");
@@ -571,11 +594,23 @@ pub fn download_and_extract_with_progress<F: FnMut(u64, u64, &str)>(
         zip_path.display()
     );
     let url_path = format!("{}{}", flavor.repo_base_path(), entry.zip_filename);
-    winhttp_download_file_cb(REPO_HOST, &url_path, &zip_path, entry.size_bytes, |done, total| {
-        on_progress(done, total, "Downloading system image...");
-    })?;
+    download_https_to_file_resumable(
+        REPO_HOST,
+        &url_path,
+        &zip_path,
+        entry.size_bytes,
+        &[],
+        cancel,
+        |done, total, status| {
+            on_progress(done, total, status.unwrap_or("Downloading system image..."));
+        },
+    )?;
 
-    on_progress(entry.size_bytes, entry.size_bytes.max(1), "Extracting system image...");
+    on_progress(
+        entry.size_bytes,
+        entry.size_bytes.max(1),
+        "Extracting system image...",
+    );
     println!("Extracting system image...");
     let extract_res = fast_extract_zip(&zip_path, &dest_dir);
     let _ = fs::remove_file(&zip_path);
@@ -588,6 +623,16 @@ pub fn download_and_extract_with_progress<F: FnMut(u64, u64, &str)>(
             dest_dir.display()
         )
     })
+}
+
+/// Download and unpack an official `x86_64` image for `api_level` (30–36) and `flavor`,
+/// reporting `(downloaded_bytes, total_bytes, phase)` to `on_progress`.
+pub fn download_and_extract_with_progress<F: FnMut(u64, u64, &str)>(
+    api_level: u32,
+    flavor: ImageFlavor,
+    on_progress: F,
+) -> Result<InstalledAndroidImage, String> {
+    download_and_extract_cancellable(api_level, flavor, None, on_progress)
 }
 
 /// Download and unpack an official `x86_64` image for `api_level` (34–36) and `flavor`.
@@ -661,8 +706,13 @@ impl Drop for WinHttpHandle {
     }
 }
 
-fn open_https_request(host: &str, path: &str) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle), String> {
-    let ua = to_wide("Valkyr/0.4");
+fn open_https_request_opts(
+    host: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    receive_timeout_ms: i32,
+) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u32), String> {
+    let ua = to_wide(&format!("Valkyr/{}", env!("CARGO_PKG_VERSION")));
     let session = unsafe {
         WinHttpOpen(
             PCWSTR(ua.as_ptr()),
@@ -677,7 +727,7 @@ fn open_https_request(host: &str, path: &str) -> Result<(WinHttpHandle, WinHttpH
     }
     let session = WinHttpHandle(session);
     unsafe {
-        let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 120_000);
+        let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 20_000, receive_timeout_ms);
     }
 
     let host_w = to_wide(host);
@@ -705,8 +755,21 @@ fn open_https_request(host: &str, path: &str) -> Result<(WinHttpHandle, WinHttpH
     }
     let req = WinHttpHandle(req);
 
+    let headers_w: Option<Vec<u16>> = if extra_headers.is_empty() {
+        None
+    } else {
+        let mut joined = String::new();
+        for (k, v) in extra_headers {
+            joined.push_str(k);
+            joined.push_str(": ");
+            joined.push_str(v);
+            joined.push_str("\r\n");
+        }
+        Some(joined.encode_utf16().collect())
+    };
+
     unsafe {
-        WinHttpSendRequest(req.0, None, None, 0, 0, 0)
+        WinHttpSendRequest(req.0, headers_w.as_deref(), None, 0, 0, 0)
             .map_err(|e| format!("WinHttpSendRequest failed: {e}"))?;
         WinHttpReceiveResponse(req.0, std::ptr::null_mut())
             .map_err(|e| format!("WinHttpReceiveResponse failed: {e}"))?;
@@ -725,30 +788,95 @@ fn open_https_request(host: &str, path: &str) -> Result<(WinHttpHandle, WinHttpH
         )
         .map_err(|e| format!("WinHttpQueryHeaders failed: {e}"))?;
     }
-    if !(200..300).contains(&status_code) {
-        return Err(format!("HTTPS GET https://{host}{path} returned HTTP {status_code}"));
-    }
 
-    Ok((session, conn, req))
+    Ok((session, conn, req, status_code))
 }
 
-fn winhttp_get_string(host: &str, path: &str) -> Result<String, String> {
-    let (_s, _c, req) = open_https_request(host, path)?;
+fn query_header_string(req: *mut core::ffi::c_void, query: u32, custom_name: Option<&str>) -> Option<String> {
+    let name_w = custom_name.map(to_wide);
+    let name_ptr = name_w
+        .as_ref()
+        .map(|w| PCWSTR(w.as_ptr()))
+        .unwrap_or_else(PCWSTR::null);
+    let mut buf = [0u16; 256];
+    let mut byte_len = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            req,
+            query,
+            name_ptr,
+            Some(buf.as_mut_ptr().cast()),
+            &mut byte_len,
+            std::ptr::null_mut(),
+        )
+        .ok()?;
+    }
+    let u16_len = (byte_len as usize) / std::mem::size_of::<u16>();
+    let slice = &buf[..u16_len.min(buf.len())];
+    let trimmed = slice
+        .iter()
+        .position(|&c| c == 0)
+        .map(|i| &slice[..i])
+        .unwrap_or(slice);
+    Some(String::from_utf16_lossy(trimmed).trim().to_string())
+}
+
+fn query_content_length(req: *mut core::ffi::c_void) -> Option<u64> {
+    query_header_string(req, WINHTTP_QUERY_CONTENT_LENGTH, None)
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+}
+
+/// Parse an HTTP `Content-Range` header such as `"bytes 1048576-2097151/10485760"` into `(start, total)`.
+pub(crate) fn parse_content_range(header: &str) -> Option<(u64, Option<u64>)> {
+    let rest = header.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, _end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        total_part.trim().parse::<u64>().ok()
+    };
+    Some((start, total))
+}
+
+/// Public zero-dependency HTTPS GET returning UTF-8 text (reused for manifests and GitHub Releases API).
+pub fn http_get_string(
+    host: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<String, String> {
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(600 * attempt as u64));
+        }
+        match http_get_string_once(host, path, extra_headers) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn http_get_string_once(
+    host: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<String, String> {
+    let (_s, _c, req, status_code) = open_https_request_opts(host, path, extra_headers, 25_000)?;
+    if !(200..300).contains(&status_code) {
+        return Err(format!(
+            "HTTPS GET https://{host}{path} returned HTTP {status_code}"
+        ));
+    }
     let mut out = Vec::with_capacity(64 * 1024);
     let mut buf = vec![0u8; 32 * 1024];
     loop {
-        let mut avail = 0u32;
-        unsafe {
-            WinHttpQueryDataAvailable(req.0, &mut avail)
-                .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
-        }
-        if avail == 0 {
-            break;
-        }
-        let want = (avail as usize).min(buf.len()) as u32;
         let mut read = 0u32;
         unsafe {
-            WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read)
+            WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
                 .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
         }
         if read == 0 {
@@ -756,109 +884,237 @@ fn winhttp_get_string(host: &str, path: &str) -> Result<String, String> {
         }
         out.extend_from_slice(&buf[..read as usize]);
         if out.len() > 16 * 1024 * 1024 {
-            return Err("Manifest exceeded 16 MiB cap".into());
+            return Err("Response exceeded 16 MiB cap".into());
         }
     }
-    String::from_utf8(out).map_err(|e| format!("Invalid UTF-8 manifest: {e}"))
+    String::from_utf8(out).map_err(|e| format!("Invalid UTF-8 response: {e}"))
 }
 
-/// Public zero-dependency HTTPS file downloader (reused for system images, runtime, and Magisk APK).
+fn winhttp_get_string(host: &str, path: &str) -> Result<String, String> {
+    http_get_string(host, path, &[])
+}
+
+/// Public zero-dependency HTTPS file downloader (reused for system images, runtime, Magisk APK, and auto-updater).
 pub fn download_https_to_file<F: FnMut(u64, u64)>(
-    host: &str,
-    path: &str,
-    dest: &Path,
-    expected_bytes: u64,
-    on_bytes: F,
-) -> Result<(), String> {
-    winhttp_download_file_cb(host, path, dest, expected_bytes, on_bytes)
-}
-
-fn winhttp_download_file_cb<F: FnMut(u64, u64)>(
     host: &str,
     path: &str,
     dest: &Path,
     expected_bytes: u64,
     mut on_bytes: F,
 ) -> Result<(), String> {
-    let (_s, _c, req) = open_https_request(host, path)?;
-    let mut content_len = 0u32;
-    let mut cl_size = std::mem::size_of::<u32>() as u32;
-    let http_content_len = unsafe {
-        WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&mut content_len as *mut u32).cast()),
-            &mut cl_size,
-            std::ptr::null_mut(),
-        )
-        .is_ok()
-            .then_some(content_len as u64)
-            .filter(|&n| n > 0)
-    };
-    let effective_expected = http_content_len.unwrap_or(expected_bytes);
+    download_https_to_file_resumable(host, path, dest, expected_bytes, &[], None, |done, total, _| {
+        on_bytes(done, total);
+    })
+}
+
+/// Stall-proof, auto-resuming HTTPS file downloader using HTTP `Range: bytes=N-` requests.
+///
+/// - Uses a 20-second per-read receive timeout so stalled TCP streams recover promptly instead of
+///   hanging silently for minutes.
+/// - Preserves the `.part` file across transient drops, resets, and cancellations so progress is
+///   never lost and automatically resumes from the exact last flushed byte.
+/// - Resets the consecutive-retry budget whenever forward progress is made, allowing multi-gigabyte
+///   downloads to complete reliably over unstable connections.
+pub fn download_https_to_file_resumable<F: FnMut(u64, u64, Option<&str>)>(
+    host: &str,
+    path: &str,
+    dest: &Path,
+    expected_bytes: u64,
+    extra_headers: &[(&str, &str)],
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<(), String> {
+    const MAX_CONSECUTIVE_RETRIES: u32 = 12;
+    const RECEIVE_TIMEOUT_MS: i32 = 20_000;
+
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if is_cancelled() {
+        return Err("Download cancelled".into());
+    }
 
     let tmp = dest.with_extension("part");
-    let mut file = File::create(&tmp).map_err(|e| format!("Create {} failed: {e}", tmp.display()))?;
+    let mut offset = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    if expected_bytes > 0 && offset > expected_bytes {
+        let _ = fs::remove_file(&tmp);
+        offset = 0;
+    }
+
+    let mut total_expected = expected_bytes;
     let mut buf = vec![0u8; 256 * 1024];
-    let mut total = 0u64;
+    let mut consecutive_failures = 0u32;
     let mut last_pct = 999u64;
 
-    let download_result: Result<(), String> = (|| {
-        loop {
-            let mut avail = 0u32;
-            unsafe {
-                WinHttpQueryDataAvailable(req.0, &mut avail)
-                    .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
+    loop {
+        if is_cancelled() {
+            return Err("Download cancelled".into());
+        }
+
+        let range_val = (offset > 0).then(|| format!("bytes={offset}-"));
+        let mut req_headers: Vec<(&str, &str)> = extra_headers.to_vec();
+        if let Some(ref rv) = range_val {
+            req_headers.push(("Range", rv.as_str()));
+        }
+
+        let attempt_res: Result<bool, String> = (|| {
+            let (_s, _c, req, status_code) =
+                open_https_request_opts(host, path, &req_headers, RECEIVE_TIMEOUT_MS)?;
+
+            if status_code == 416 {
+                // Range Not Satisfiable — either the `.part` file is already complete or stale.
+                if total_expected > 0 && offset == total_expected {
+                    return Ok(true);
+                }
+                let _ = fs::remove_file(&tmp);
+                offset = 0;
+                return Err("Server rejected resume offset (HTTP 416); restarting from 0".into());
             }
-            if avail == 0 {
-                break;
+
+            if status_code != 200 && status_code != 206 {
+                return Err(format!(
+                    "HTTPS GET https://{host}{path} returned HTTP {status_code}"
+                ));
             }
-            let want = (avail as usize).min(buf.len()) as u32;
-            let mut read = 0u32;
-            unsafe {
-                WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read)
-                    .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
+
+            let resp_content_len = query_content_length(req.0);
+            let mut file = if status_code == 206 && offset > 0 {
+                if let Some(cr) = query_header_string(req.0, WINHTTP_QUERY_CUSTOM, Some("Content-Range"))
+                    && let Some((cr_start, cr_total)) = parse_content_range(&cr)
+                {
+                    if cr_start != offset {
+                        return Err(format!(
+                            "Resume offset mismatch (wanted {offset}, got {cr_start})"
+                        ));
+                    }
+                    if let Some(t) = cr_total {
+                        total_expected = t;
+                    }
+                } else if let Some(cl) = resp_content_len {
+                    total_expected = offset.saturating_add(cl);
+                }
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(&tmp)
+                    .map_err(|e| format!("Open {} failed: {e}", tmp.display()))?;
+                f.seek(SeekFrom::Start(offset))
+                    .map_err(|e| format!("Seek {} failed: {e}", tmp.display()))?;
+                f
+            } else {
+                // Server sent full 200 OK — start cleanly from byte 0.
+                offset = 0;
+                if let Some(cl) = resp_content_len {
+                    total_expected = cl;
+                }
+                File::create(&tmp).map_err(|e| format!("Create {} failed: {e}", tmp.display()))?
+            };
+
+            let effective_total = total_expected.max(offset).max(1);
+            if offset > 0 {
+                on_progress(offset, effective_total, None);
             }
-            if read == 0 {
-                break;
+
+            let start_offset = offset;
+            loop {
+                if is_cancelled() {
+                    let _ = file.flush();
+                    return Err("Download cancelled".into());
+                }
+                let mut read = 0u32;
+                let read_res = unsafe {
+                    WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read)
+                };
+                if let Err(e) = read_res {
+                    let _ = file.flush();
+                    return Err(format!("Connection interrupted: {e}"));
+                }
+                if read == 0 {
+                    break;
+                }
+                file.write_all(&buf[..read as usize])
+                    .map_err(|e| format!("Disk write failed: {e}"))?;
+                offset += read as u64;
+                if offset > start_offset {
+                    consecutive_failures = 0;
+                }
+                let denom = total_expected.max(offset).max(1);
+                on_progress(offset, denom, None);
+
+                if total_expected > 0
+                    && let Some(raw_pct) = (offset * 100).checked_div(total_expected)
+                {
+                    let pct = raw_pct.min(100);
+                    if pct >= last_pct + 5 || last_pct == 999 || pct == 100 {
+                        print!(
+                            "\r  Progress: {pct}% ({:.1} / {:.1} MiB)",
+                            offset as f64 / 1_048_576.0,
+                            total_expected as f64 / 1_048_576.0
+                        );
+                        let _ = std::io::stdout().flush();
+                        last_pct = pct;
+                    }
+                }
             }
-            file.write_all(&buf[..read as usize])
-                .map_err(|e| format!("Disk write failed: {e}"))?;
-            total += read as u64;
-            on_bytes(total, effective_expected);
-            if let Some(raw_pct) = (total * 100).checked_div(effective_expected) {
-                let pct = raw_pct.min(100);
-                if pct >= last_pct + 5 || last_pct == 999 || pct == 100 {
-                    print!(
-                        "\r  Progress: {pct}% ({:.1} / {:.1} MiB)",
-                        total as f64 / 1_048_576.0,
-                        effective_expected as f64 / 1_048_576.0
-                    );
-                    let _ = std::io::stdout().flush();
-                    last_pct = pct;
+
+            file.flush().map_err(|e| format!("Flush failed: {e}"))?;
+            if total_expected > 0 && offset < total_expected {
+                return Err(format!(
+                    "Stream ended early at {:.1} / {:.1} MiB",
+                    offset as f64 / 1_048_576.0,
+                    total_expected as f64 / 1_048_576.0
+                ));
+            }
+            if total_expected > 0 && offset > total_expected {
+                let got = offset;
+                let _ = fs::remove_file(&tmp);
+                offset = 0;
+                return Err(format!(
+                    "Downloaded size ({got} B) exceeded expected ({total_expected} B)"
+                ));
+            }
+            println!();
+            Ok(true)
+        })();
+
+        match attempt_res {
+            Ok(true) => break,
+            Ok(false) => continue,
+            Err(e) => {
+                if is_cancelled() {
+                    return Err("Download cancelled (partial progress saved for resume)".into());
+                }
+                // Don't retry permanent client errors (except 416 handled above) or disk failures.
+                let non_retryable = e.starts_with("Disk write failed")
+                    || e.starts_with("Create ")
+                    || e.contains("returned HTTP 404")
+                    || e.contains("returned HTTP 403")
+                    || e.contains("returned HTTP 401");
+                if non_retryable || consecutive_failures >= MAX_CONSECUTIVE_RETRIES {
+                    return Err(format!(
+                        "{e} (after {consecutive_failures} retries; partial file kept for resume)"
+                    ));
+                }
+                consecutive_failures += 1;
+                let backoff_secs = (consecutive_failures as u64).min(6);
+                let msg = format!(
+                    "Connection stalled — resuming from {:.1} MiB (retry {consecutive_failures}/{MAX_CONSECUTIVE_RETRIES})...",
+                    offset as f64 / 1_048_576.0
+                );
+                on_progress(offset, total_expected.max(offset).max(1), Some(&msg));
+                // Sleep in small increments so Cancel responds immediately.
+                for _ in 0..(backoff_secs * 10) {
+                    if is_cancelled() {
+                        return Err("Download cancelled (partial progress saved for resume)".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }
-        println!();
-        file.flush().map_err(|e| format!("Flush failed: {e}"))?;
-        if let Some(cl) = http_content_len
-            && total != cl
-        {
-            return Err(format!(
-                "Truncated download: received {total} bytes, expected {cl} bytes"
-            ));
-        }
-        Ok(())
-    })();
+    }
 
-    drop(file);
-    if let Err(e) = download_result {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
     }
     if let Err(e) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
         return Err(format!("Rename to {} failed: {e}", dest.display()));
     }
     Ok(())

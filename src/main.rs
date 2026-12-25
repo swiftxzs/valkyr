@@ -27,6 +27,7 @@ mod overlay;
 mod pc_devices;
 mod pci;
 mod serial;
+mod updater;
 mod virtio;
 mod vmm;
 mod whpx;
@@ -38,13 +39,15 @@ use vmm::{SharedFramebuffer, VmConfig, VmTelemetry, WhpxVm, default_linux_cmdlin
 
 fn print_help() {
     println!(
-        "Valkyr v{} — Pure-Rust Windows WHPX + RTX Vulkan Android Gaming Emulator\n\
+        "Valkyr v{} — Pure-Rust Windows WHPX + RTX Vulkan Android Emulator\n\
          \n\
          USAGE:\n\
-           valkyr                      Open the Valkyr Android Gaming Studio GUI\n\
+           valkyr                      Open the Valkyr Android Emulator GUI\n\
            valkyr [OPTIONS]\n\
          \n\
          OPTIONS:\n\
+           -V, --version               Show Valkyr app version\n\
+           --check-update              Check GitHub Releases for a newer Valkyr version\n\
            --launcher                  Explicitly open the Valkyr Launcher GUI\n\
            --demo-window               Open built-in WHPX + Direct3D 11 DXGI Flip-Model hardware demo\n\
            --probe                     Check WHPX, XApic, GPU/Vulkan/gfxstream, ADB, and Android images\n\
@@ -156,6 +159,7 @@ fn real_main() -> Result<(), String> {
     let mut cfg = VmConfig::default();
     let mut headless = false;
     let mut open_launcher = false;
+    let mut check_update = false;
     let mut _demo_window = false;
     let mut probe = false;
     let mut list_android = false;
@@ -188,6 +192,11 @@ fn real_main() -> Result<(), String> {
                 print_help();
                 return Ok(());
             }
+            "-V" | "--version" => {
+                println!("Valkyr v{}", updater::CURRENT_VERSION);
+                return Ok(());
+            }
+            "--check-update" => check_update = true,
             "--launcher" => open_launcher = true,
             "--demo-window" => _demo_window = true,
             "--probe" => probe = true,
@@ -317,6 +326,19 @@ fn real_main() -> Result<(), String> {
 
     if open_launcher {
         return launcher::run_launcher();
+    }
+
+    if check_update {
+        let chk = updater::check_for_updates()?;
+        if chk.is_newer {
+            println!(
+                "Update available: Valkyr v{} (installed: v{})\n  Release: {}",
+                chk.latest.version, chk.current, chk.latest.html_url
+            );
+        } else {
+            println!("Valkyr v{} is up to date.", chk.current);
+        }
+        return Ok(());
     }
 
     if probe {
@@ -929,6 +951,19 @@ mod tests {
         assert_eq!(list[2].api_level, 34);
         assert_eq!(list[2].zip_filename, "x86_64-34_r14.zip");
         assert_eq!(list[2].size_bytes, 1_073_741_824);
+    }
+
+    #[test]
+    fn content_range_parser_handles_resume_headers() {
+        assert_eq!(
+            images::parse_content_range("bytes 224501760-1404346367/1404346368"),
+            Some((224_501_760, Some(1_404_346_368)))
+        );
+        assert_eq!(
+            images::parse_content_range("bytes 0-99/*"),
+            Some((0, None))
+        );
+        assert_eq!(images::parse_content_range("invalid"), None);
     }
 
     #[test]

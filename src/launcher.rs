@@ -1,4 +1,4 @@
-//! Valkyr Native Rust Android Gaming Studio (`eframe`/`egui`).
+//! Valkyr Native Rust Android Emulator (`eframe`/`egui`).
 //!
 //! Powered by Google's official Android Emulator (WHPX + Vulkan 1.4 `gfxstream`):
 //! - Multi-version Android switcher (11 / 12L / 13 / 14 / 15 / 16 · Google Play + ARM64)
@@ -12,14 +12,15 @@ use crate::adb;
 use crate::android::{DeviceProfile, ExternalVmm, GfxstreamAvdOptions, detect_external_vmm};
 use crate::gfxstream::{HostGpuCapabilities, probe_host_gpu};
 use crate::images::{
-    ImageFlavor, download_and_extract_with_progress, find_installed_gpu_runtime,
-    find_installed_image_flavor, install_gpu_runtime_with_progress, valkyr_data_dir,
+    ImageFlavor, download_and_extract_cancellable, find_installed_gpu_runtime,
+    find_installed_image_flavor, install_gpu_runtime_cancellable, valkyr_data_dir,
 };
 use crate::keymapper::{
     InputBridgeConfig, InputMode, KeymapProfile, TapBinding, load_or_create_profile, name_to_vk,
     save_profile, spawn_keymapper, vk_to_name,
 };
 use crate::magisk::{self, RootStatus};
+use crate::updater::{self, CURRENT_VERSION, ReleaseInfo, UpdateCheck};
 use crate::whpx;
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId,
@@ -123,6 +124,7 @@ enum NavTab {
     Instances,
     Keymaps,
     Hardware,
+    About,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +193,7 @@ enum IconKind {
     Package,
     Save,
     Reset,
+    Info,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,11 +206,65 @@ enum BtnStyle {
 
 struct DownloadState {
     active: bool,
+    cancellable: bool,
     label: String,
     phase: String,
     done_bytes: u64,
     total_bytes: u64,
+    speed_bps: f64,
+    last_sample_bytes: u64,
+    last_sample_at: Option<std::time::Instant>,
     error: Option<String>,
+}
+
+impl DownloadState {
+    fn reset_progress(&mut self, label: impl Into<String>, phase: impl Into<String>, cancellable: bool) {
+        self.active = true;
+        self.cancellable = cancellable;
+        self.label = label.into();
+        self.phase = phase.into();
+        self.done_bytes = 0;
+        self.total_bytes = 1;
+        self.speed_bps = 0.0;
+        self.last_sample_bytes = 0;
+        self.last_sample_at = Some(std::time::Instant::now());
+        self.error = None;
+    }
+
+    fn update_progress(&mut self, done: u64, total: u64, phase: &str) {
+        let now = std::time::Instant::now();
+        if let Some(prev) = self.last_sample_at {
+            let dt = now.duration_since(prev).as_secs_f64();
+            if dt >= 0.4 {
+                if done >= self.last_sample_bytes {
+                    let inst_bps = (done - self.last_sample_bytes) as f64 / dt;
+                    self.speed_bps = if self.speed_bps <= 1.0 {
+                        inst_bps
+                    } else {
+                        self.speed_bps * 0.65 + inst_bps * 0.35
+                    };
+                }
+                self.last_sample_bytes = done;
+                self.last_sample_at = Some(now);
+            }
+        } else {
+            self.last_sample_bytes = done;
+            self.last_sample_at = Some(now);
+        }
+        if phase.contains("stalled") || phase.contains("Extracting") || phase.contains("Fetching") {
+            self.speed_bps = 0.0;
+        }
+        self.done_bytes = done;
+        self.total_bytes = total.max(1);
+        self.phase = phase.to_string();
+    }
+}
+
+struct UpdateUiState {
+    checking: bool,
+    last_check: Option<UpdateCheck>,
+    error: Option<String>,
+    banner_dismissed: bool,
 }
 
 struct RunningInstance {
@@ -269,8 +326,13 @@ struct ValkyrLauncher {
     keymap_choice: KeymapChoice,
     // Running Android instances (multi-instance capable)
     instances: Vec<RunningInstance>,
-    // Background download status
+    // Background download status & cancel signal
     download: Arc<Mutex<DownloadState>>,
+    download_cancel: Arc<AtomicBool>,
+    // Auto-updater state & post-update quit trigger
+    auto_update: bool,
+    updater_state: Arc<Mutex<UpdateUiState>>,
+    pending_quit: Arc<AtomicBool>,
     // Interactive keymap studio state
     editor_preset: String,
     editor_profile: KeymapProfile,
@@ -333,12 +395,25 @@ impl ValkyrLauncher {
             instances: Vec::new(),
             download: Arc::new(Mutex::new(DownloadState {
                 active: false,
+                cancellable: false,
                 label: String::new(),
                 phase: String::new(),
                 done_bytes: 0,
                 total_bytes: 1,
+                speed_bps: 0.0,
+                last_sample_bytes: 0,
+                last_sample_at: None,
                 error: None,
             })),
+            download_cancel: Arc::new(AtomicBool::new(false)),
+            auto_update: true,
+            updater_state: Arc::new(Mutex::new(UpdateUiState {
+                checking: false,
+                last_check: None,
+                error: None,
+                banner_dismissed: false,
+            })),
+            pending_quit: Arc::new(AtomicBool::new(false)),
             editor_preset: "fps".into(),
             editor_profile,
             editor_path,
@@ -356,6 +431,10 @@ impl ValkyrLauncher {
             logo_tex: None,
         };
         app.load_settings();
+        updater::cleanup_old_updater_files();
+        if app.auto_update {
+            app.start_check_updates(true);
+        }
         app
     }
 
@@ -437,6 +516,7 @@ impl ValkyrLauncher {
                         _ => KeymapChoice::Fps,
                     };
                 }
+                "auto_update" => self.auto_update = v != "false" && v != "0",
                 _ => {}
             }
         }
@@ -462,7 +542,7 @@ impl ValkyrLauncher {
         };
         let body = format!(
             "api={}\nflavor={flv_slug}\ncpus={}\nram_gb={}\nfps={}\nresolution={res_slug}\n\
-             landscape={}\nquick_boot={}\nhud_overlay={}\ndevice_profile={}\ninput_mode={mode_slug}\nkeymap={}\n",
+             landscape={}\nquick_boot={}\nhud_overlay={}\ndevice_profile={}\ninput_mode={mode_slug}\nkeymap={}\nauto_update={}\n",
             self.selected_api,
             self.cpus,
             self.ram_gb,
@@ -472,6 +552,7 @@ impl ValkyrLauncher {
             self.hud_overlay,
             self.device_profile.slug(),
             self.keymap_choice.slug(),
+            self.auto_update,
         );
         let _ = std::fs::write(p, body);
     }
@@ -506,31 +587,37 @@ impl ValkyrLauncher {
             if dl.active {
                 return;
             }
-            dl.active = true;
-            dl.label = format!("Android {} · {}", api_to_android_ver(api), flavor.label());
-            dl.phase = "Connecting to Google repository...".into();
-            dl.done_bytes = 0;
-            dl.total_bytes = 1;
-            dl.error = None;
+            self.download_cancel.store(false, Ordering::Release);
+            dl.reset_progress(
+                format!("Android {} · {}", api_to_android_ver(api), flavor.label()),
+                "Connecting to Google repository...",
+                true,
+            );
         }
         let dl_arc = self.download.clone();
+        let cancel_arc = self.download_cancel.clone();
         let logs = self.logs.clone();
         self.log(format!(
-            "Downloading Android {} (API {api}) · {}...",
+            "Downloading Android {} (API {api}) · {} (auto-resume enabled)...",
             api_to_android_ver(api),
             flavor.label()
         ));
 
         std::thread::spawn(move || {
-            let res = download_and_extract_with_progress(api, flavor, |done, total, phase| {
-                if let Ok(mut st) = dl_arc.lock() {
-                    st.done_bytes = done;
-                    st.total_bytes = total.max(1);
-                    st.phase = phase.to_string();
-                }
-            });
+            let res = download_and_extract_cancellable(
+                api,
+                flavor,
+                Some(cancel_arc.as_ref()),
+                |done, total, phase| {
+                    if let Ok(mut st) = dl_arc.lock() {
+                        st.update_progress(done, total, phase);
+                    }
+                },
+            );
             let mut st = dl_arc.lock().unwrap();
             st.active = false;
+            st.cancellable = false;
+            st.speed_bps = 0.0;
             match res {
                 Ok(img) => {
                     st.phase = "Installed".into();
@@ -546,7 +633,7 @@ impl ValkyrLauncher {
                 Err(e) => {
                     st.error = Some(e.clone());
                     if let Ok(mut g) = logs.lock() {
-                        g.push(format!("Download failed: {e}"));
+                        g.push(format!("Download stopped: {e}"));
                     }
                 }
             }
@@ -559,27 +646,31 @@ impl ValkyrLauncher {
             if dl.active {
                 return;
             }
-            dl.active = true;
-            dl.label = "Google Android Emulator (WHPX · Vulkan)".into();
-            dl.phase = "Fetching manifest...".into();
-            dl.done_bytes = 0;
-            dl.total_bytes = 1;
-            dl.error = None;
+            self.download_cancel.store(false, Ordering::Release);
+            dl.reset_progress(
+                "Google Android Emulator (WHPX · Vulkan)",
+                "Fetching manifest...",
+                true,
+            );
         }
         let dl_arc = self.download.clone();
+        let cancel_arc = self.download_cancel.clone();
         let logs = self.logs.clone();
         self.log("Installing official Google Android Emulator (WHPX + Vulkan)...");
 
         std::thread::spawn(move || {
-            let res = install_gpu_runtime_with_progress(|done, total, phase| {
-                if let Ok(mut st) = dl_arc.lock() {
-                    st.done_bytes = done;
-                    st.total_bytes = total.max(1);
-                    st.phase = phase.to_string();
-                }
-            });
+            let res = install_gpu_runtime_cancellable(
+                Some(cancel_arc.as_ref()),
+                |done, total, phase| {
+                    if let Ok(mut st) = dl_arc.lock() {
+                        st.update_progress(done, total, phase);
+                    }
+                },
+            );
             let mut st = dl_arc.lock().unwrap();
             st.active = false;
+            st.cancellable = false;
+            st.speed_bps = 0.0;
             match res {
                 Ok(exe) => {
                     st.phase = "Installed".into();
@@ -591,6 +682,135 @@ impl ValkyrLauncher {
                     st.error = Some(e.clone());
                     if let Ok(mut g) = logs.lock() {
                         g.push(format!("Google Android Emulator install failed: {e}"));
+                    }
+                }
+            }
+        });
+    }
+
+    fn start_check_updates(&self, quiet: bool) {
+        {
+            let mut st = self.updater_state.lock().unwrap();
+            if st.checking {
+                return;
+            }
+            st.checking = true;
+            st.error = None;
+            if !quiet {
+                st.banner_dismissed = false;
+            }
+        }
+        let state = self.updater_state.clone();
+        let logs = self.logs.clone();
+        if !quiet {
+            self.log(format!("Checking GitHub for updates (current v{CURRENT_VERSION})..."));
+        }
+        std::thread::spawn(move || {
+            if quiet {
+                std::thread::sleep(std::time::Duration::from_millis(900));
+            }
+            let res = updater::check_for_updates();
+            let mut st = state.lock().unwrap();
+            st.checking = false;
+            match res {
+                Ok(check) => {
+                    let newer = check.is_newer;
+                    let latest_ver = check.latest.version.clone();
+                    st.last_check = Some(check);
+                    st.error = None;
+                    if newer {
+                        if let Ok(mut g) = logs.lock() {
+                            g.push(format!(
+                                "Update available: Valkyr v{latest_ver} (installed: v{CURRENT_VERSION})"
+                            ));
+                        }
+                    } else if !quiet
+                        && let Ok(mut g) = logs.lock()
+                    {
+                        g.push(format!("Valkyr v{CURRENT_VERSION} is up to date."));
+                    }
+                }
+                Err(e) => {
+                    if !quiet {
+                        st.error = Some(e.clone());
+                        if let Ok(mut g) = logs.lock() {
+                            g.push(format!("Update check failed: {e}"));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn start_install_update(&self, release: ReleaseInfo) {
+        {
+            let mut dl = self.download.lock().unwrap();
+            if dl.active {
+                return;
+            }
+            self.download_cancel.store(false, Ordering::Release);
+            dl.reset_progress(
+                format!("Valkyr v{} Update", release.version),
+                "Connecting to GitHub Releases...",
+                true,
+            );
+        }
+        let dl_arc = self.download.clone();
+        let cancel_arc = self.download_cancel.clone();
+        let quit_arc = self.pending_quit.clone();
+        let logs = self.logs.clone();
+        let target_ver = release.version.clone();
+        self.log(format!("Downloading Valkyr v{target_ver} update..."));
+
+        std::thread::spawn(move || {
+            let res = updater::download_update(
+                &release,
+                Some(cancel_arc.as_ref()),
+                |done, total, phase| {
+                    if let Ok(mut st) = dl_arc.lock() {
+                        st.update_progress(done, total, phase);
+                    }
+                },
+            );
+            match res {
+                Ok(downloaded) => {
+                    if let Ok(mut st) = dl_arc.lock() {
+                        st.phase = format!("Launching Valkyr v{target_ver} installer...");
+                        st.cancellable = false;
+                        st.speed_bps = 0.0;
+                    }
+                    match updater::launch_update_installer(&downloaded) {
+                        Ok(()) => {
+                            if let Ok(mut g) = logs.lock() {
+                                g.push(format!(
+                                    "Update v{target_ver} ready — closing Valkyr to install & relaunch..."
+                                ));
+                            }
+                            if let Ok(mut st) = dl_arc.lock() {
+                                st.active = false;
+                            }
+                            quit_arc.store(true, Ordering::Release);
+                        }
+                        Err(e) => {
+                            if let Ok(mut st) = dl_arc.lock() {
+                                st.active = false;
+                                st.error = Some(e.clone());
+                            }
+                            if let Ok(mut g) = logs.lock() {
+                                g.push(format!("Failed to launch updater: {e}"));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut st) = dl_arc.lock() {
+                        st.active = false;
+                        st.cancellable = false;
+                        st.speed_bps = 0.0;
+                        st.error = Some(e.clone());
+                    }
+                    if let Ok(mut g) = logs.lock() {
+                        g.push(format!("Update download failed: {e}"));
                     }
                 }
             }
@@ -618,12 +838,15 @@ impl ValkyrLauncher {
         let busy = self.root_busy.clone();
         {
             let mut st = dl_arc.lock().unwrap();
-            st.active = true;
-            st.label = format!("Magisk {} · Android {}", magisk::MAGISK_VERSION, api_to_android_ver(api));
-            st.phase = "Preparing Magisk patch...".into();
-            st.done_bytes = 0;
-            st.total_bytes = 1;
-            st.error = None;
+            st.reset_progress(
+                format!(
+                    "Magisk {} · Android {}",
+                    magisk::MAGISK_VERSION,
+                    api_to_android_ver(api)
+                ),
+                "Preparing Magisk patch...",
+                false,
+            );
         }
         self.log(format!(
             "Starting 1-click Magisk {} root for Android {}...",
@@ -638,9 +861,7 @@ impl ValkyrLauncher {
                 running_serial.as_deref(),
                 |phase, done, total| {
                     if let Ok(mut st) = dl_arc.lock() {
-                        st.phase = phase.to_string();
-                        st.done_bytes = done;
-                        st.total_bytes = total.max(1);
+                        st.update_progress(done, total, phase);
                     }
                 },
             );
@@ -1298,6 +1519,14 @@ fn draw_icon(painter: &egui::Painter, center: Pos2, size: f32, kind: IconKind, c
                 st,
             );
         }
+        IconKind::Info => {
+            painter.circle_stroke(center, r * 0.82, st);
+            painter.circle_filled(Pos2::new(center.x, center.y - r * 0.36), 1.15, color);
+            painter.line_segment(
+                [Pos2::new(center.x, center.y - r * 0.08), Pos2::new(center.x, center.y + r * 0.46)],
+                st,
+            );
+        }
     }
 }
 
@@ -1475,6 +1704,7 @@ fn sidebar_nav_item(
     icon: IconKind,
     label: &str,
     active: bool,
+    dot_badge: bool,
 ) -> egui::Response {
     let desired = Vec2::new(ui.available_width(), 36.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
@@ -1505,6 +1735,9 @@ fn sidebar_nav_item(
         galley,
         text_color,
     );
+    if dot_badge {
+        p.circle_filled(Pos2::new(rect.right() - 14.0, rect.center().y), 3.8, ACCENT);
+    }
     resp
 }
 
@@ -1545,6 +1778,10 @@ impl eframe::App for ValkyrLauncher {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.pending_quit.load(Ordering::Acquire) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         self.poll_running();
 
         // Sync live mode & HUD changes triggered in-game (F8 / F10) back into the Launcher UI.
@@ -1604,7 +1841,19 @@ impl eframe::App for ValkyrLauncher {
         let dl_active = self.download.lock().map(|d| d.active).unwrap_or(false);
         let opt_active = self.opt_busy.load(Ordering::Acquire);
         let root_active = self.root_busy.load(Ordering::Acquire);
-        if dl_active || opt_active || root_active || !self.instances.is_empty() {
+        let (upd_checking, update_avail) = self
+            .updater_state
+            .lock()
+            .map(|u| {
+                let avail = u
+                    .last_check
+                    .as_ref()
+                    .filter(|c| c.is_newer)
+                    .map(|c| c.latest.clone());
+                (u.checking, avail)
+            })
+            .unwrap_or((false, None));
+        if dl_active || opt_active || root_active || upd_checking || !self.instances.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
 
@@ -1649,7 +1898,7 @@ impl eframe::App for ValkyrLauncher {
                                 .color(TEXT_PRIMARY),
                         );
                         ui.label(
-                            RichText::new("WHPX · Vulkan Studio")
+                            RichText::new(format!("v{CURRENT_VERSION} · Android Emulator"))
                                 .font(body_font(11.0))
                                 .color(TEXT_MUTED),
                         );
@@ -1658,12 +1907,13 @@ impl eframe::App for ValkyrLauncher {
 
                 ui.add_space(22.0);
 
-                for (tab, icon, label) in [
-                    (NavTab::Instances, IconKind::Instances, "Instances"),
-                    (NavTab::Keymaps, IconKind::Keymap, "Keymap Studio"),
-                    (NavTab::Hardware, IconKind::Hardware, "Hardware & Engine"),
+                for (tab, icon, label, badge) in [
+                    (NavTab::Instances, IconKind::Instances, "Instances", false),
+                    (NavTab::Keymaps, IconKind::Keymap, "Keymap Studio", false),
+                    (NavTab::Hardware, IconKind::Hardware, "Hardware & Engine", false),
+                    (NavTab::About, IconKind::Info, "About", update_avail.is_some()),
                 ] {
-                    if sidebar_nav_item(ui, icon, label, self.tab == tab).clicked() {
+                    if sidebar_nav_item(ui, icon, label, self.tab == tab, badge).clicked() {
                         self.tab = tab;
                     }
                     ui.add_space(4.0);
@@ -1873,10 +2123,12 @@ impl eframe::App for ValkyrLauncher {
                     let g = self.download.lock().unwrap();
                     (
                         g.active,
+                        g.cancellable,
                         g.label.clone(),
                         g.phase.clone(),
                         g.done_bytes,
                         g.total_bytes,
+                        g.speed_bps,
                         g.error.clone(),
                     )
                 };
@@ -1898,23 +2150,130 @@ impl eframe::App for ValkyrLauncher {
                     ui.add_space(10.0);
                 }
 
+                // Non-intrusive Auto-Update Available Banner
+                let banner_dismissed = self
+                    .updater_state
+                    .lock()
+                    .map(|u| u.banner_dismissed)
+                    .unwrap_or(false);
+                if let Some(ref rel) = update_avail
+                    && !banner_dismissed
+                    && !dl_snap.0
+                {
+                    let mut do_update = false;
+                    let mut open_about = false;
+                    let mut dismiss = false;
+                    Frame::NONE
+                        .fill(ACCENT_TINT)
+                        .stroke(Stroke::new(1.0_f32, ACCENT_BORDER))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(14, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                status_badge(ui, "Update Available", ACCENT, bg_surface(), ACCENT);
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Valkyr v{} is ready (installed: v{CURRENT_VERSION})",
+                                        rel.version
+                                    ))
+                                    .font(bold_font(12.5))
+                                    .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if action_button(ui, None, "Dismiss", BtnStyle::Ghost, true)
+                                        .clicked()
+                                    {
+                                        dismiss = true;
+                                    }
+                                    if action_button(ui, None, "Details", BtnStyle::Secondary, true)
+                                        .clicked()
+                                    {
+                                        open_about = true;
+                                    }
+                                    if action_button(
+                                        ui,
+                                        Some(IconKind::Download),
+                                        &format!("Update to v{}", rel.version),
+                                        BtnStyle::Primary,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        do_update = true;
+                                    }
+                                });
+                            });
+                        });
+                    if dismiss && let Ok(mut u) = self.updater_state.lock() {
+                        u.banner_dismissed = true;
+                    }
+                    if open_about {
+                        self.tab = NavTab::About;
+                    }
+                    if do_update {
+                        self.start_install_update(rel.clone());
+                    }
+                    ui.add_space(12.0);
+                }
+
                 if dl_snap.0 {
                     surface_card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        let frac = (dl_snap.3 as f32 / dl_snap.4.max(1) as f32).clamp(0.0, 1.0);
+                        let frac = (dl_snap.4 as f32 / dl_snap.5.max(1) as f32).clamp(0.0, 1.0);
+                        let speed_mibs = dl_snap.6 / 1_048_576.0;
+                        let eta_str = if speed_mibs >= 0.05 && dl_snap.5 > dl_snap.4 {
+                            let secs = ((dl_snap.5 - dl_snap.4) as f64 / dl_snap.6).round() as u64;
+                            if secs >= 60 {
+                                format!(" · {}m {:02}s", secs / 60, secs % 60)
+                            } else {
+                                format!(" · {}s", secs)
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let speed_str = if speed_mibs >= 0.05 {
+                            format!(" · {:.1} MiB/s{eta_str}", speed_mibs)
+                        } else {
+                            String::new()
+                        };
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("{} — {}", dl_snap.1, dl_snap.2))
+                                RichText::new(format!("{} — {}", dl_snap.2, dl_snap.3))
                                     .font(bold_font(13.0))
                                     .color(TEXT_PRIMARY),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                if dl_snap.1 {
+                                    let cancel_btn = ui.add(
+                                        egui::Button::new(
+                                            RichText::new("Cancel")
+                                                .font(body_font(11.0))
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .fill(bg_surface_2())
+                                        .stroke(Stroke::new(1.0_f32, border_control()))
+                                        .corner_radius(CornerRadius::same(4)),
+                                    );
+                                    if cancel_btn.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    if cancel_btn.clicked() {
+                                        self.download_cancel.store(true, Ordering::Release);
+                                        if let Ok(mut st) = self.download.lock() {
+                                            st.phase = "Cancelling (saving progress for resume)...".into();
+                                        }
+                                    }
+                                }
                                 ui.label(
                                     RichText::new(format!(
-                                        "{:.0}% · {:.1} / {:.1} MiB",
+                                        "{:.0}% · {:.1} / {:.1} MiB{speed_str}",
                                         frac * 100.0,
-                                        dl_snap.3 as f64 / 1_048_576.0,
-                                        dl_snap.4 as f64 / 1_048_576.0
+                                        dl_snap.4 as f64 / 1_048_576.0,
+                                        dl_snap.5 as f64 / 1_048_576.0
                                     ))
                                     .font(mono_font(12.0))
                                     .color(ACCENT),
@@ -1930,7 +2289,7 @@ impl eframe::App for ValkyrLauncher {
                         );
                     });
                     ui.add_space(14.0);
-                } else if let Some(err) = dl_snap.5 {
+                } else if let Some(err) = dl_snap.7 {
                     let mut dismiss_err = false;
                     Frame::NONE
                         .fill(SEMANTIC_RED_TINT)
@@ -1972,6 +2331,7 @@ impl eframe::App for ValkyrLauncher {
                     NavTab::Instances => self.render_instances_tab(ui, dl_snap.0, opt_active),
                     NavTab::Keymaps => self.render_keymaps_tab(ui),
                     NavTab::Hardware => self.render_hardware_tab(ui, dl_snap.0),
+                    NavTab::About => self.render_about_tab(ui, dl_snap.0),
                 });
             });
     }
@@ -3170,6 +3530,286 @@ impl ValkyrLauncher {
             });
         });
     }
+
+    fn render_about_tab(&mut self, ui: &mut egui::Ui, dl_active: bool) {
+        ui.label(
+            RichText::new("About Valkyr")
+                .font(bold_font(20.0))
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(14.0);
+
+        // --- App Version & Build Identity Card ---
+        surface_card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                if let Some(tex) = &self.logo_tex {
+                    ui.add(
+                        egui::Image::new(tex)
+                            .fit_to_exact_size(Vec2::splat(48.0))
+                            .corner_radius(CornerRadius::same(10)),
+                    );
+                } else {
+                    let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+                    draw_brand_mark(ui.painter(), mark_rect);
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Valkyr · Android Emulator")
+                                .font(bold_font(17.0))
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(6.0);
+                        status_badge(
+                            ui,
+                            &format!("v{CURRENT_VERSION}"),
+                            ACCENT,
+                            ACCENT_TINT,
+                            ACCENT,
+                        );
+                    });
+                    ui.label(
+                        RichText::new("Pure-Rust Windows Android emulator · WHPX + RTX Vulkan 1.4")
+                            .font(body_font(12.5))
+                            .color(TEXT_SECONDARY),
+                    );
+                });
+            });
+
+            ui.add_space(14.0);
+            let exe_path = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "valkyr.exe".into());
+            let data_dir = valkyr_data_dir();
+            let install_kind = updater::detect_install_kind();
+
+            let rows: &[(&str, String, Color32)] = &[
+                ("App Version", format!("v{CURRENT_VERSION}"), ACCENT),
+                ("Architecture", "Windows x64 (Pure Rust · Native Win32/DXGI/WHPX)".into(), TEXT_PRIMARY),
+                ("Installation Type", install_kind.label().into(), TEXT_PRIMARY),
+                ("Executable Path", exe_path, TEXT_SECONDARY),
+                ("Data Directory", data_dir.display().to_string(), TEXT_SECONDARY),
+                ("GitHub Repository", updater::REPO_URL.into(), TEXT_SECONDARY),
+                ("License", "MIT License · Copyright (c) 2026 swiftxzs".into(), TEXT_SECONDARY),
+            ];
+
+            for (i, (k, v, col)) in rows.iter().enumerate() {
+                if i > 0 {
+                    hairline(ui);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(170.0, 20.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(*k).font(body_font(12.5)).color(TEXT_SECONDARY));
+                        },
+                    );
+                    ui.label(RichText::new(v).font(mono_font(11.5)).color(*col));
+                });
+                ui.add_space(6.0);
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if action_button(ui, None, "Open Data Folder", BtnStyle::Secondary, true).clicked() {
+                    let _ = std::fs::create_dir_all(&data_dir);
+                    updater::open_shell_target(&data_dir.to_string_lossy());
+                }
+                if action_button(ui, None, "GitHub Repository", BtnStyle::Ghost, true).clicked() {
+                    updater::open_shell_target(updater::REPO_URL);
+                }
+                if action_button(ui, None, "All Releases", BtnStyle::Ghost, true).clicked() {
+                    updater::open_shell_target(updater::RELEASES_URL);
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // --- Auto-Updater Card ---
+        let (checking, last_check, check_err) = self
+            .updater_state
+            .lock()
+            .map(|u| (u.checking, u.last_check.clone(), u.error.clone()))
+            .unwrap_or((false, None, None));
+
+        surface_card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Software Updates")
+                        .font(bold_font(15.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(8.0);
+                if checking {
+                    status_badge(
+                        ui,
+                        "Checking...",
+                        SEMANTIC_AMBER,
+                        SEMANTIC_AMBER_TINT,
+                        SEMANTIC_AMBER,
+                    );
+                } else if let Some(ref chk) = last_check {
+                    if chk.is_newer {
+                        status_badge(
+                            ui,
+                            &format!("v{} Available", chk.latest.version),
+                            ACCENT,
+                            ACCENT_TINT,
+                            ACCENT,
+                        );
+                    } else {
+                        status_badge(ui, "Up to Date", ACCENT, ACCENT_TINT, ACCENT);
+                    }
+                } else if check_err.is_some() {
+                    status_badge(
+                        ui,
+                        "Check Failed",
+                        SEMANTIC_RED,
+                        SEMANTIC_RED_TINT,
+                        SEMANTIC_RED,
+                    );
+                } else {
+                    status_badge(ui, "Not Checked Yet", TEXT_MUTED, bg_surface_2(), TEXT_SECONDARY);
+                }
+            });
+
+            ui.add_space(8.0);
+            if let Some(ref chk) = last_check {
+                let date = chk
+                    .latest
+                    .published_at
+                    .split('T')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("recent");
+                let summary = if chk.is_newer {
+                    format!(
+                        "New version available: Valkyr v{} (published {date}). You are running v{CURRENT_VERSION}.",
+                        chk.latest.version
+                    )
+                } else {
+                    format!(
+                        "You are running the latest version of Valkyr (v{CURRENT_VERSION}, latest release: v{} · {date}).",
+                        chk.latest.version
+                    )
+                };
+                ui.label(RichText::new(summary).font(body_font(12.5)).color(TEXT_SECONDARY));
+            } else if let Some(ref err) = check_err {
+                ui.label(
+                    RichText::new(format!("Could not reach GitHub Releases: {err}"))
+                        .font(body_font(12.5))
+                        .color(SEMANTIC_RED),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "Installed version: v{CURRENT_VERSION}. Valkyr checks GitHub Releases automatically and installs updates in-place."
+                    ))
+                    .font(body_font(12.5))
+                    .color(TEXT_SECONDARY),
+                );
+            }
+
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.label(
+                    RichText::new("Auto-Check on Startup")
+                        .font(body_font(12.5))
+                        .color(TEXT_SECONDARY),
+                );
+                if segmented_control(
+                    ui,
+                    &mut self.auto_update,
+                    &[(true, "On"), (false, "Off")],
+                ) {
+                    self.save_settings();
+                }
+            });
+
+            ui.add_space(12.0);
+            let mut trigger_check = false;
+            let mut trigger_install: Option<ReleaseInfo> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(ref chk) = last_check
+                    && chk.is_newer
+                    && action_button(
+                        ui,
+                        Some(IconKind::Download),
+                        &format!("Download & Install v{}", chk.latest.version),
+                        BtnStyle::Primary,
+                        !dl_active && !checking,
+                    )
+                    .clicked()
+                {
+                    trigger_install = Some(chk.latest.clone());
+                }
+                if action_button(
+                    ui,
+                    Some(IconKind::Reset),
+                    if checking { "Checking..." } else { "Check for Updates" },
+                    BtnStyle::Secondary,
+                    !checking,
+                )
+                .clicked()
+                {
+                    trigger_check = true;
+                }
+                if let Some(ref chk) = last_check
+                    && action_button(ui, None, "Open Release Page", BtnStyle::Ghost, true).clicked()
+                {
+                    updater::open_shell_target(&chk.latest.html_url);
+                }
+            });
+            if trigger_check {
+                self.start_check_updates(false);
+            }
+            if let Some(rel) = trigger_install {
+                self.start_install_update(rel);
+            }
+
+            if let Some(ref chk) = last_check
+                && !chk.latest.notes.trim().is_empty()
+            {
+                ui.add_space(12.0);
+                hairline(ui);
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("Release Notes — {}", chk.latest.title))
+                        .font(bold_font(12.5))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                Frame::NONE
+                    .fill(bg_app())
+                    .stroke(Stroke::new(1.0_f32, border_hairline()))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("release_notes_scroll")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(chk.latest.notes.trim())
+                                        .font(mono_font(11.0))
+                                        .color(TEXT_SECONDARY),
+                                );
+                            });
+                    });
+            }
+        });
+    }
 }
 
 fn egui_key_to_vk(key: egui::Key) -> Option<i32> {
@@ -3281,7 +3921,7 @@ fn apply_dark_titlebar(hwnd: HWND) {
     }
 }
 
-/// Launch the native Rust Valkyr Gaming Studio window.
+/// Launch the native Rust Valkyr Android Emulator window.
 pub fn run_launcher() -> Result<(), String> {
     let icon = egui::IconData {
         rgba: VALKYR_ICON_RGBA.to_vec(),
@@ -3290,7 +3930,7 @@ pub fn run_launcher() -> Result<(), String> {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Valkyr · Android Gaming Studio")
+            .with_title("Valkyr · Android Emulator")
             .with_inner_size([1160.0, 740.0])
             .with_min_inner_size([980.0, 600.0])
             .with_icon(Arc::new(icon)),
