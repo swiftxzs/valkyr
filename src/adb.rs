@@ -276,13 +276,33 @@ pub fn run_after_boot(
 }
 
 /// Live-rotate a running Google Android Emulator instance deterministically to Portrait (`false`)
-/// or Landscape (`true`), only issuing `emu rotate` when current orientation actually differs.
+/// or Landscape (`true`), accounting for whether the AVD's native framebuffer is landscape or portrait.
 pub fn set_live_orientation(console_port: u16, landscape: bool) -> Result<(), String> {
     let adb_exe = find_adb().ok_or_else(|| "adb.exe not found".to_string())?;
     let serial = format!("emulator-{console_port}");
-    let target_rot = if landscape { "1" } else { "0" };
 
-    // Query current user_rotation / display rotation so we don't blindly double-toggle `emu rotate`!
+    // Detect native physical display orientation (`Physical size: WxH`) so rotation 0 vs 1
+    // maps accurately for both native-landscape (1920x1080) and native-portrait (1080x1920) AVDs.
+    let native_landscape = Command::new(&adb_exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-s", &serial, "shell", "wm size"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let line = txt.lines().find(|l| l.contains("Physical size:"))?;
+            let dims = line.split("Physical size:").nth(1)?.trim();
+            let (w_s, h_s) = dims.split_once('x')?;
+            let w: u32 = w_s.trim().parse().ok()?;
+            let h: u32 = h_s.trim().parse().ok()?;
+            Some(w > h)
+        })
+        .unwrap_or(false);
+
+    let target_rot = if landscape == native_landscape { "0" } else { "1" };
+
+    // Query current user_rotation so we only issue `emu rotate` when orientation actually differs.
     let cur_rot = Command::new(&adb_exe)
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-s", &serial, "shell", "settings get system user_rotation"])
@@ -291,7 +311,8 @@ pub fn set_live_orientation(console_port: u16, landscape: bool) -> Result<(), St
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-    let cur_is_landscape = cur_rot == "1" || cur_rot == "3";
+    let rot_is_90 = cur_rot == "1" || cur_rot == "3";
+    let cur_is_landscape = if native_landscape { !rot_is_90 } else { rot_is_90 };
 
     if cur_is_landscape != landscape {
         let _ = Command::new(&adb_exe)

@@ -287,20 +287,28 @@ pub fn build_gfxstream_avd_command(
         2048
     };
     let orientation = if opts.width > opts.height {
-        "Landscape"
+        "landscape"
     } else {
-        "Portrait"
+        "portrait"
     };
-    // Emulator `hw.lcd.width` / `hw.lcd.height` are always defined in portrait base coords
-    // while `hw.initialOrientation` rotates the viewport to Landscape!
-    let (lcd_w, lcd_h) = if opts.width > opts.height {
-        (opts.height, opts.width)
-    } else {
-        (opts.width, opts.height)
-    };
+    // Set native framebuffer dimensions directly to match the chosen orientation (e.g. 1920x1080
+    // for Landscape, 1080x1920 for Portrait) and pass `-skin WxH` + lowercase
+    // `hw.initialOrientation` so Google's emulator opens directly in true Landscape (including
+    // Home Screen & Play Store) instead of falling back to a portrait phone window.
+    let lcd_w = opts.width;
+    let lcd_h = opts.height;
+    let skin_spec = format!("{lcd_w}x{lcd_h}");
     let tag_display = match opts.flavor {
         ImageFlavor::PlayStore => "Google Play",
     };
+
+    // Detect if display geometry (resolution or orientation) changed since the last launch
+    // of this AVD; if so, skip loading the stale Quick-Boot snapshot once so the new geometry
+    // takes effect cleanly and gets saved into the refreshed snapshot.
+    let geom_marker = avd_dir.join(".valkyr_display_geom");
+    let prev_geom = fs::read_to_string(&geom_marker).ok();
+    let geom_changed = prev_geom.as_deref().map(str::trim) != Some(skin_spec.as_str());
+    let _ = fs::write(&geom_marker, &skin_spec);
 
     let ini_path = avd_home.join(format!("{avd_name}.ini"));
     let ini_body = format!(
@@ -360,6 +368,8 @@ pub fn build_gfxstream_avd_command(
          runtime.network.speed=full\n\
          showDeviceFrame=no\n\
          skin.dynamic=yes\n\
+         skin.name={skin_spec}\n\
+         skin.path=_no_skin\n\
          tag.display={tag_display}\n\
          tag.id={flavor_tag}\n\
          vm.heapSize=1024\n",
@@ -395,6 +405,8 @@ pub fn build_gfxstream_avd_command(
         .args([
             "-avd",
             &avd_name,
+            "-skin",
+            &skin_spec,
             "-accel",
             "on",
             "-gpu",
@@ -424,8 +436,8 @@ pub fn build_gfxstream_avd_command(
         ]);
     if opts.cold_boot {
         cmd.args(["-no-snapshot-load", "-no-snapshot-save"]);
-    } else if magisk_force_cold {
-        // Cold-boot once to load the updated ramdisk.img, then save a fresh Quick-Boot snapshot!
+    } else if magisk_force_cold || geom_changed {
+        // Cold-boot once to load the updated ramdisk.img or display geometry, then save a fresh Quick-Boot snapshot!
         cmd.arg("-no-snapshot-load");
     }
     if opts.headless {
