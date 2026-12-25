@@ -994,6 +994,7 @@ pub fn download_https_to_file_resumable<F: FnMut(u64, u64, Option<&str>)>(
                 let mut f = OpenOptions::new()
                     .create(true)
                     .write(true)
+                    .truncate(false)
                     .open(&tmp)
                     .map_err(|e| format!("Open {} failed: {e}", tmp.display()))?;
                 f.seek(SeekFrom::Start(offset))

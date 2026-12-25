@@ -1,25 +1,28 @@
 //! Low-latency native Rust input bridge & External Keyboard Connector for Valkyr:
 //! - Three live-toggleable input modes (`F8` in-game or 1-click in Valkyr Launcher):
 //!   1. `Joystick` — 125 Hz 10-finger multi-touch keymapper (WASD joystick, RMB FPS mouse-look, hotkeys)
-//!   2. `Manual`   — Direct touch / mouse-only mode (all virtual fingers & external keys released)
-//!   3. `External` — Hardware External Keyboard Connector: injects raw Linux `EV_KEY` scancodes
-//!      over Emulator Console TCP with full N-key rollover, modifiers, arrows, and F-keys, while
-//!      hiding Android's soft IME (`show_ime_with_hard_keyboard=0`) like a real USB/BT keyboard.
+//!   2. `Manual`   — Direct touch + native physical keyboard with on-screen soft keyboard enabled
+//!   3. `External` — Native Hardware External Keyboard mode: passes all physical keystrokes
+//!      straight through to Qt `emulator.exe` (`hw.keyboard=yes` -> Android `/dev/input/*` `qwerty2`)
+//!      with full N-key rollover, modifiers, symbols, clipboard shortcuts, and zero TCP latency,
+//!      while hiding Android's soft IME (`show_ime_with_hard_keyboard=0`) like a real USB/BT keyboard.
 //! - Scoped Win32 `WH_KEYBOARD_LL` hook (only intercepts while Android window is focused) prevents
-//!   double keystrokes in `External` mode and stray letter leaks in `Joystick` mode.
+//!   stray letter leaks in `Joystick` mode while leaving `External` and `Manual` 100% pass-through.
 //! - Live `F9` hot-reload of `.cfg` profiles from `%LOCALAPPDATA%\Valkyr\keymaps\` without restart.
 
 use crate::adb;
 use crate::images::valkyr_data_dir;
 use crate::overlay::{HudState, spawn_hud_overlay};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -89,8 +92,6 @@ struct HookShared {
     rmb_down: AtomicBool,
     /// Bitmask of Win32 VK codes (0..=255) intercepted in Joystick mode (WASD + profile taps).
     joystick_vks: Mutex<[u64; 4]>,
-    /// Queued `(linux_evdev_keycode, is_down)` hardware key transitions for External KB mode.
-    ext_events: Mutex<Vec<(u16, bool)>>,
 }
 
 static HOOK_SHARED: OnceLock<HookShared> = OnceLock::new();
@@ -103,7 +104,6 @@ fn hook_shared() -> &'static HookShared {
         lmb_down: AtomicBool::new(false),
         rmb_down: AtomicBool::new(false),
         joystick_vks: Mutex::new([0; 4]),
-        ext_events: Mutex::new(Vec::new()),
     })
 }
 
@@ -148,6 +148,7 @@ fn has_vk_bit(mask: &[u64; 4], vk: u32) -> bool {
 }
 
 /// Map a Windows Virtual-Key code (`VK_*`) to its standard Linux kernel `EV_KEY` scancode.
+#[allow(dead_code)]
 pub fn vk_to_linux_keycode(vk: u32) -> Option<u16> {
     Some(match vk {
         // Letters (QWERTY row order)
@@ -259,6 +260,26 @@ pub fn vk_to_linux_keycode(vk: u32) -> Option<u16> {
     })
 }
 
+/// Determine whether the low-level Win32 keyboard hook should swallow a key event from Qt.
+///
+/// - `External` & `Manual`: NEVER swallow keys. Google's Android Emulator (`hw.keyboard=yes`)
+///   natively translates Windows key events into Linux `EV_KEY` scancodes on Android's `qwerty2`
+///   device with full Shift/Ctrl/Alt modifiers, symbols (`@`, `.`), clipboard shortcuts, and
+///   N-key rollover (whereas Ranchu's console `event send 1:<code>:<v>` silently drops `EV_KEY`).
+/// - `Joystick`: swallow only mapped gaming keys (and `Esc` while FPS cursor-lock is active)
+///   so WASD/hotkeys drive virtual touch without leaking stray letters into Android.
+pub fn should_swallow_key(
+    mode: InputMode,
+    vk: u32,
+    cursor_lock: bool,
+    joystick_mask: &[u64; 4],
+) -> bool {
+    match mode {
+        InputMode::External | InputMode::Manual => false,
+        InputMode::Joystick => (vk == 0x1B && cursor_lock) || has_vk_bit(joystick_mask, vk),
+    }
+}
+
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let shared = hook_shared();
@@ -284,32 +305,18 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 || ctrl_shift_esc
                 || (alt_held && (vk == 0x09 || vk == 0x73));
 
-            if !is_system_combo && (is_down || is_up) {
-                match mode {
-                    InputMode::External => {
-                        if let Some(linux_code) = vk_to_linux_keycode(vk) {
-                            if let Ok(mut q) = shared.ext_events.lock()
-                                && q.len() < 256
-                            {
-                                q.push((linux_code, is_down));
-                            }
-                            // Swallow from Qt so Android receives a clean single hardware EV_KEY!
-                            return LRESULT(1);
-                        }
-                    }
-                    InputMode::Joystick => {
-                        // Swallow Escape while cursor-lock is active so unlocking doesn't trigger Android Back.
-                        if vk == 0x1B && shared.cursor_lock.load(Ordering::Relaxed) {
-                            return LRESULT(1);
-                        }
-                        if let Ok(mask) = shared.joystick_vks.try_lock()
-                            && has_vk_bit(&mask, vk)
-                        {
-                            // Swallow mapped gaming keys so they drive touch joystick/taps cleanly.
-                            return LRESULT(1);
-                        }
-                    }
-                    InputMode::Manual => {}
+            if !is_system_combo
+                && (is_down || is_up)
+                && mode == InputMode::Joystick
+            {
+                let cursor_lock = shared.cursor_lock.load(Ordering::Relaxed);
+                let mask = shared
+                    .joystick_vks
+                    .try_lock()
+                    .map(|g| *g)
+                    .unwrap_or([0; 4]);
+                if should_swallow_key(mode, vk, cursor_lock, &mask) {
+                    return LRESULT(1);
                 }
             }
         }
@@ -440,20 +447,52 @@ impl Drop for SharedHookGuard {
     }
 }
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Toggle Android's `show_ime_with_hard_keyboard` setting after Android finishes booting
-/// so External Keyboard mode hides the on-screen touch keyboard reliably even on cold startup.
+/// so External Keyboard mode hides the on-screen touch keyboard while Manual/Joystick show it.
+/// Uses a generation token so rapid mode switches before boot completes never race out-of-order.
 fn sync_android_hard_kb_setting(
     console_port: u16,
     stop: Arc<AtomicBool>,
+    sync_gen: Arc<AtomicU64>,
     external_connected: bool,
 ) {
+    let my_gen = sync_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let Some(adb_exe) = adb::find_adb() else {
+        return;
+    };
     let val = if external_connected { "0" } else { "1" };
-    adb::run_after_boot(
-        console_port,
-        stop,
-        format!("settings put secure show_ime_with_hard_keyboard {val}"),
-        None,
-    );
+    let serial = format!("emulator-{console_port}");
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while !stop.load(Ordering::Acquire)
+            && sync_gen.load(Ordering::Acquire) == my_gen
+            && Instant::now() < deadline
+        {
+            if let Ok(out) = Command::new(&adb_exe)
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-s", &serial, "shell", "getprop", "sys.boot_completed"])
+                .output()
+                && out.status.success()
+                && String::from_utf8_lossy(&out.stdout).trim() == "1"
+            {
+                if sync_gen.load(Ordering::Acquire) == my_gen {
+                    let _ = Command::new(&adb_exe)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args([
+                            "-s",
+                            &serial,
+                            "shell",
+                            &format!("settings put secure show_ime_with_hard_keyboard {val}"),
+                        ])
+                        .output();
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(800));
+        }
+    });
 }
 
 // Linux evdev constants for Emulator Console `event send <type>:<code>:<value>`.
@@ -1039,12 +1078,6 @@ impl ConsoleTouchClient {
         }
         self.finger_up(slot)
     }
-
-    fn send_hw_key(&mut self, linux_code: u16, down: bool) -> bool {
-        let v = if down { 1 } else { 0 };
-        let cmd = format!("event send {EV_KEY}:{linux_code}:{v} {EV_SYN}:{SYN_REPORT}:0\n");
-        self.send_line(&cmd)
-    }
 }
 
 pub struct InputBridgeConfig {
@@ -1075,7 +1108,6 @@ fn release_all(
     lmb_fire_slot: &mut Option<u8>,
     rmb_aim_slot: &mut Option<u8>,
     taps: &mut TapSlotPool,
-    held_hw_keys: &mut HashSet<u16>,
 ) {
     if *joy_active {
         let _ = client.finger_up(0);
@@ -1093,9 +1125,6 @@ fn release_all(
     }
     for slot in taps.release_all() {
         let _ = client.finger_up(slot);
-    }
-    for code in held_hw_keys.drain() {
-        let _ = client.send_hw_key(code, false);
     }
 }
 
@@ -1132,9 +1161,15 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
     };
 
     let init_mode = InputMode::from_u8(shared_mode.load(Ordering::Acquire));
+    let kb_sync_gen = Arc::new(AtomicU64::new(0));
     update_joystick_vk_mask(&profile);
     hook_shared().mode.store(init_mode as u8, Ordering::Release);
-    sync_android_hard_kb_setting(console_port, stop.clone(), init_mode == InputMode::External);
+    sync_android_hard_kb_setting(
+        console_port,
+        stop.clone(),
+        kb_sync_gen.clone(),
+        init_mode == InputMode::External,
+    );
 
     let _hook_guard = SharedHookGuard::acquire();
     let hud_stop = Arc::new(AtomicBool::new(false));
@@ -1167,7 +1202,6 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
     let mut lmb_fire_slot: Option<u8> = None;
     let mut rmb_aim_slot: Option<u8> = None;
     let mut tap_slots = TapSlotPool::new();
-    let mut held_hw_keys: HashSet<u16> = HashSet::new();
     let mut last_hud_rect = RECT::default();
     let mut hud_ver: u64 = 1;
 
@@ -1207,11 +1241,15 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 &mut lmb_fire_slot,
                 &mut rmb_aim_slot,
                 &mut tap_slots,
-                &mut held_hw_keys,
             );
             active_mode = requested_mode;
             hook_shared().mode.store(active_mode as u8, Ordering::Release);
-            sync_android_hard_kb_setting(console_port, stop.clone(), active_mode == InputMode::External);
+            sync_android_hard_kb_setting(
+                console_port,
+                stop.clone(),
+                kb_sync_gen.clone(),
+                active_mode == InputMode::External,
+            );
             hud_ver += 1;
             println!("[input-bridge:{console_port}] Mode -> {}", active_mode.label());
         }
@@ -1227,7 +1265,6 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 &mut lmb_fire_slot,
                 &mut rmb_aim_slot,
                 &mut tap_slots,
-                &mut held_hw_keys,
             );
             profile = new_prof;
             cfg_path = new_path;
@@ -1249,7 +1286,6 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 &mut lmb_fire_slot,
                 &mut rmb_aim_slot,
                 &mut tap_slots,
-                &mut held_hw_keys,
             );
             if let Ok(txt) = fs::read_to_string(&cfg_path) {
                 profile = KeymapProfile::parse(&profile.name, &txt);
@@ -1277,7 +1313,6 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                     &mut lmb_fire_slot,
                     &mut rmb_aim_slot,
                     &mut tap_slots,
-                    &mut held_hw_keys,
                 );
                 active_mode = active_mode.next();
                 shared_mode.store(active_mode as u8, Ordering::Release);
@@ -1285,6 +1320,7 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 sync_android_hard_kb_setting(
                     console_port,
                     stop.clone(),
+                    kb_sync_gen.clone(),
                     active_mode == InputMode::External,
                 );
                 hud_ver += 1;
@@ -1302,7 +1338,6 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                     &mut lmb_fire_slot,
                     &mut rmb_aim_slot,
                     &mut tap_slots,
-                    &mut held_hw_keys,
                 );
                 if let Ok(txt) = fs::read_to_string(&cfg_path) {
                     profile = KeymapProfile::parse(&profile.name, &txt);
@@ -1426,48 +1461,16 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 &mut lmb_fire_slot,
                 &mut rmb_aim_slot,
                 &mut tap_slots,
-                &mut held_hw_keys,
             );
             continue;
         };
 
         // --- Mode Branching ---
-        match active_mode {
-            InputMode::Manual => {
-                if let Ok(mut q) = hook_shared().ext_events.lock() {
-                    q.clear();
-                }
-                continue;
-            }
-            InputMode::External => {
-                let pending: Vec<(u16, bool)> = hook_shared()
-                    .ext_events
-                    .lock()
-                    .map(|mut q| std::mem::take(&mut *q))
-                    .unwrap_or_default();
-                for (code, down) in pending {
-                    if down {
-                        held_hw_keys.insert(code);
-                    } else {
-                        held_hw_keys.remove(&code);
-                    }
-                    if !client.send_hw_key(code, down) {
-                        // Attempt automatic console reconnect before bailing out!
-                        if let Some(reconn) = ConsoleTouchClient::connect(console_port) {
-                            client = reconn;
-                            let _ = client.send_hw_key(code, down);
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                continue;
-            }
-            InputMode::Joystick => {
-                if let Ok(mut q) = hook_shared().ext_events.lock() {
-                    q.clear();
-                }
-            }
+        // In both `Manual` and `External` modes, physical keyboard input passes natively through
+        // Qt `emulator.exe` (`hw.keyboard=yes`) into Android's `qwerty2` device with zero hook
+        // interception. `External` hides the on-screen soft IME; `Manual` shows it.
+        if active_mode != InputMode::Joystick {
+            continue;
         }
 
         // --- Joystick Mode: 1. WASD (Instant Flick Swipes in `runner` preset, or Analog Joystick) ---
@@ -1636,7 +1639,6 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
         &mut lmb_fire_slot,
         &mut rmb_aim_slot,
         &mut tap_slots,
-        &mut held_hw_keys,
     );
     hud_stop.store(true, Ordering::Release);
     let _ = hud_thread.join();

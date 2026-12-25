@@ -889,13 +889,22 @@ mod tests {
         assert_eq!(pool.acquire(9), Some(s0)); // freed slot cleanly reused
         assert_eq!(pool.release_all().len(), 2);
 
-        // Verify 3-mode InputMode cycle (Joystick -> External -> Manual -> Joystick) & Linux EV_KEY map.
-        use keymapper::{InputMode, vk_to_linux_keycode};
+        // Verify 3-mode InputMode cycle (Joystick -> External -> Manual -> Joystick), hook passthrough, & Linux EV_KEY map.
+        use keymapper::{InputMode, should_swallow_key, vk_to_linux_keycode};
         assert_eq!(InputMode::Joystick.next(), InputMode::External);
         assert_eq!(InputMode::External.next(), InputMode::Manual);
         assert_eq!(InputMode::Manual.next(), InputMode::Joystick);
         assert_eq!(InputMode::parse_str("external"), Some(InputMode::External));
         assert_eq!(InputMode::parse_str("manual"), Some(InputMode::Manual));
+        let mut w_mask = [0u64; 4];
+        w_mask[0x57 / 64] |= 1u64 << (0x57 % 64);
+        assert!(!should_swallow_key(InputMode::External, 0x57, false, &w_mask));
+        assert!(!should_swallow_key(InputMode::External, 0x41, false, &w_mask));
+        assert!(!should_swallow_key(InputMode::Manual, 0x57, false, &w_mask));
+        assert!(should_swallow_key(InputMode::Joystick, 0x57, false, &w_mask));
+        assert!(!should_swallow_key(InputMode::Joystick, 0x41, false, &w_mask));
+        assert!(should_swallow_key(InputMode::Joystick, 0x1B, true, &w_mask));
+        assert!(!should_swallow_key(InputMode::Joystick, 0x1B, false, &w_mask));
         assert_eq!(vk_to_linux_keycode(0x57), Some(17)); // W
         assert_eq!(vk_to_linux_keycode(0x41), Some(30)); // A
         assert_eq!(vk_to_linux_keycode(0x53), Some(31)); // S
