@@ -11,7 +11,7 @@
 //!   never bypass the freshly patched (or restored stock) `ramdisk.img`.
 
 use crate::adb;
-use crate::images::{InstalledAndroidImage, download_https_to_file, valkyr_data_dir};
+use crate::images::{ImageFlavor, InstalledAndroidImage, download_https_to_file, valkyr_data_dir};
 use std::fs;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
@@ -140,10 +140,10 @@ pub fn pending_apk_install(image_dir: &Path, avd_dir: &Path) -> Option<(PathBuf,
     None
 }
 
-/// Mark every existing AVD folder for `api_level` (including multi-instance slots) with a marker file.
-fn mark_all_avds_flag(api_level: u32, filename: &str) {
+/// Mark every existing AVD folder for `(api_level, flavor)` (including multi-instance slots) with a marker file.
+fn mark_all_avds_flag(api_level: u32, flavor: ImageFlavor, filename: &str) {
     let avd_home = valkyr_data_dir().join("avd");
-    let prefix = format!("valkyr_api{api_level}_playstore");
+    let prefix = format!("valkyr_api{api_level}_{}", flavor.avd_slug());
     if let Ok(entries) = fs::read_dir(&avd_home) {
         for e in entries.flatten() {
             let p = e.path();
@@ -158,10 +158,10 @@ fn mark_all_avds_flag(api_level: u32, filename: &str) {
     }
 }
 
-/// Mark every existing AVD folder for `api_level` (including multi-instance slots) for a one-shot Cold Boot.
-fn mark_all_avds_cold_boot(image_dir: &Path, api_level: u32) {
+/// Mark every existing AVD folder for `(api_level, flavor)` (including multi-instance slots) for a one-shot Cold Boot.
+fn mark_all_avds_cold_boot(image_dir: &Path, api_level: u32, flavor: ImageFlavor) {
     let _ = fs::write(image_dir.join(".force_cold_boot"), b"1");
-    mark_all_avds_flag(api_level, ".force_cold_boot");
+    mark_all_avds_flag(api_level, flavor, ".force_cold_boot");
 }
 
 /// Detect the compression format of `ramdisk.img` from its magic header bytes.
@@ -429,6 +429,7 @@ fn patch_via_wsl(
 pub fn root_image_with_magisk<F: FnMut(&str, u64, u64)>(
     installed: &InstalledAndroidImage,
     api_level: u32,
+    flavor: ImageFlavor,
     running_serial: Option<&str>,
     mut on_progress: F,
 ) -> Result<String, String> {
@@ -503,11 +504,11 @@ pub fn root_image_with_magisk<F: FnMut(&str, u64, u64)>(
 
     // Mark per-AVD `.install_magisk_apk` so every multi-instance slot receives Magisk Manager
     // (and also keep image-wide fallback for newly created future slots).
-    mark_all_avds_flag(api_level, ".install_magisk_apk");
+    mark_all_avds_flag(api_level, flavor, ".install_magisk_apk");
     if !installed_apk_now {
         let _ = fs::write(img_dir.join(".install_magisk_apk"), b"1");
     }
-    mark_all_avds_cold_boot(img_dir, api_level);
+    mark_all_avds_cold_boot(img_dir, api_level, flavor);
 
     // Try atomic swap immediately; if emulator holds a file lock on ramdisk.img,
     // leave `ramdisk.img.magisk` staged for `prepare_before_launch` on next boot.
@@ -544,6 +545,7 @@ pub fn root_image_with_magisk<F: FnMut(&str, u64, u64)>(
 pub fn unroot_image(
     installed: &InstalledAndroidImage,
     api_level: u32,
+    flavor: ImageFlavor,
     running_serial: Option<&str>,
 ) -> Result<String, String> {
     let img_dir = &installed.dir;
@@ -569,7 +571,7 @@ pub fn unroot_image(
             .output();
     }
 
-    mark_all_avds_cold_boot(img_dir, api_level);
+    mark_all_avds_cold_boot(img_dir, api_level, flavor);
     if atomic_replace_file(&orig, &ramdisk).is_ok() {
         let _ = fs::remove_file(&orig);
         let _ = fs::remove_file(img_dir.join(".restore_stock_ramdisk"));

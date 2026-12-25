@@ -1,6 +1,6 @@
 [package]
 name = "valkyr"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Valkyr — Pure-Rust Windows Android emulator & WHPX + Vulkan runtime"
 license = "MIT"

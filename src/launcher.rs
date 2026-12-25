@@ -303,6 +303,7 @@ impl RunningInstance {
 /// Cached local image/root inventory so the UI never stats the filesystem 10+ times per frame.
 struct ImageCacheEntry {
     api_level: u32,
+    flavor: ImageFlavor,
     installed: bool,
     root_state: RootStatus,
 }
@@ -314,21 +315,22 @@ struct ImageInventoryCache {
 
 impl ImageInventoryCache {
     fn refresh_now() -> Self {
-        let entries = [30u32, 32, 33, 34, 35, 36]
-            .into_iter()
-            .map(|api| {
-                let img = find_installed_image_flavor(api, ImageFlavor::PlayStore);
+        let mut entries = Vec::with_capacity(12);
+        for flavor in [ImageFlavor::PlayStore, ImageFlavor::GoogleApis] {
+            for api in [30u32, 32, 33, 34, 35, 36] {
+                let img = find_installed_image_flavor(api, flavor);
                 let root_state = img
                     .as_ref()
                     .map(|i| magisk::root_status(&i.dir))
                     .unwrap_or(RootStatus::Stock);
-                ImageCacheEntry {
+                entries.push(ImageCacheEntry {
                     api_level: api,
+                    flavor,
                     installed: img.is_some(),
                     root_state,
-                }
-            })
-            .collect();
+                });
+            }
+        }
         Self {
             entries,
             last_refresh: std::time::Instant::now(),
@@ -341,17 +343,17 @@ impl ImageInventoryCache {
         }
     }
 
-    fn is_installed(&self, api: u32) -> bool {
+    fn is_installed(&self, api: u32, flavor: ImageFlavor) -> bool {
         self.entries
             .iter()
-            .find(|e| e.api_level == api)
+            .find(|e| e.api_level == api && e.flavor == flavor)
             .is_some_and(|e| e.installed)
     }
 
-    fn root_status(&self, api: u32) -> RootStatus {
+    fn root_status(&self, api: u32, flavor: ImageFlavor) -> RootStatus {
         self.entries
             .iter()
-            .find(|e| e.api_level == api)
+            .find(|e| e.api_level == api && e.flavor == flavor)
             .map(|e| e.root_state)
             .unwrap_or(RootStatus::Stock)
     }
@@ -440,11 +442,14 @@ impl ValkyrLauncher {
             .unwrap_or_else(|_| (KeymapProfile::preset("fps"), PathBuf::from("fps.cfg")));
 
         let mut selected_api = 34;
-        let selected_flavor = ImageFlavor::PlayStore;
-        for api in [34, 30, 32, 33, 35, 36] {
-            if find_installed_image_flavor(api, ImageFlavor::PlayStore).is_some() {
-                selected_api = api;
-                break;
+        let mut selected_flavor = ImageFlavor::PlayStore;
+        'pick: for flavor in [ImageFlavor::PlayStore, ImageFlavor::GoogleApis] {
+            for api in [34, 30, 32, 33, 35, 36] {
+                if find_installed_image_flavor(api, flavor).is_some() {
+                    selected_api = api;
+                    selected_flavor = flavor;
+                    break 'pick;
+                }
             }
         }
 
@@ -543,7 +548,9 @@ impl ValkyrLauncher {
                     }
                 }
                 "flavor" => {
-                    self.selected_flavor = ImageFlavor::PlayStore;
+                    if let Some(f) = ImageFlavor::parse_str(v) {
+                        self.selected_flavor = f;
+                    }
                 }
                 "cpus" => {
                     if let Ok(c) = v.parse::<u32>()
@@ -619,9 +626,7 @@ impl ValkyrLauncher {
             ResolutionPreset::Qhd1440 => "1440",
             ResolutionPreset::Uhd4k => "2160",
         };
-        let flv_slug = match self.selected_flavor {
-            ImageFlavor::PlayStore => "playstore",
-        };
+        let flv_slug = self.selected_flavor.avd_slug();
         let mode_slug = match self.input_mode {
             InputMode::Joystick => "joystick",
             InputMode::Manual => "manual",
@@ -929,9 +934,14 @@ impl ValkyrLauncher {
         let running_serial = self
             .instances
             .iter()
-            .find(|i| !i.is_stopping() && i.api_level == self.selected_api)
+            .find(|i| {
+                !i.is_stopping()
+                    && i.api_level == self.selected_api
+                    && i.flavor == self.selected_flavor
+            })
             .map(|i| format!("emulator-{}", i.console_port));
         let api = self.selected_api;
+        let flavor = self.selected_flavor;
         let dl_arc = self.download.clone();
         let logs = self.logs.clone();
         let busy = self.root_busy.clone();
@@ -944,24 +954,27 @@ impl ValkyrLauncher {
             }
             st.reset_progress(
                 format!(
-                    "Magisk {} · Android {}",
+                    "Magisk {} · Android {} ({})",
                     magisk::MAGISK_VERSION,
-                    api_to_android_ver(api)
+                    api_to_android_ver(api),
+                    flavor.short_label()
                 ),
                 "Preparing Magisk patch...",
                 false,
             );
         }
         self.log(format!(
-            "Starting 1-click Magisk {} root for Android {}...",
+            "Starting 1-click Magisk {} root for Android {} ({})...",
             magisk::MAGISK_VERSION,
-            api_to_android_ver(api)
+            api_to_android_ver(api),
+            flavor.short_label()
         ));
 
         std::thread::spawn(move || {
             let res = magisk::root_image_with_magisk(
                 &installed,
                 api,
+                flavor,
                 running_serial.as_deref(),
                 |phase, done, total| {
                     if let Ok(mut st) = dl_arc.lock() {
@@ -1003,17 +1016,19 @@ impl ValkyrLauncher {
         let running_serial = self
             .instances
             .iter()
-            .find(|i| i.api_level == self.selected_api)
+            .find(|i| i.api_level == self.selected_api && i.flavor == self.selected_flavor)
             .map(|i| format!("emulator-{}", i.console_port));
         let logs = self.logs.clone();
         let busy = self.root_busy.clone();
         let api = self.selected_api;
+        let flavor = self.selected_flavor;
         self.log(format!(
-            "Restoring stock unrooted ramdisk for Android {}...",
-            api_to_android_ver(api)
+            "Restoring stock unrooted ramdisk for Android {} ({})...",
+            api_to_android_ver(api),
+            flavor.short_label()
         ));
         std::thread::spawn(move || {
-            match magisk::unroot_image(&installed, api, running_serial.as_deref()) {
+            match magisk::unroot_image(&installed, api, flavor, running_serial.as_deref()) {
                 Ok(msg) => {
                     if let Ok(mut g) = logs.lock() {
                         g.push(msg);
@@ -1169,11 +1184,11 @@ impl ValkyrLauncher {
                 // If rooted with Magisk, also apply true system-wide `resetprop` phone spoofing.
                 let fps_target = self.fps;
                 let dp = self.device_profile;
-                let avd_name = if slot <= 1 {
-                    format!("valkyr_api{}_playstore", self.selected_api)
-                } else {
-                    format!("valkyr_api{}_playstore_i{slot}", self.selected_api)
-                };
+                let avd_name = crate::android::avd_name_for(
+                    self.selected_api,
+                    self.selected_flavor,
+                    slot,
+                );
                 let avd_dir = valkyr_data_dir().join("avd").join(format!("{avd_name}.avd"));
                 let pending_magisk_apk = magisk::pending_apk_install(&installed.dir, &avd_dir);
                 adb::run_after_boot(
@@ -2622,20 +2637,19 @@ impl ValkyrLauncher {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    status_badge(
-                        ui,
-                        "Google Play + ARM64 (libndk_translation)",
-                        ACCENT,
-                        ACCENT_TINT,
-                        ACCENT,
-                    );
+                    let badge_txt = match self.selected_flavor {
+                        ImageFlavor::PlayStore => "Google Play + ARM64 (libndk_translation)",
+                        ImageFlavor::GoogleApis => "Clean · No Play Store + ARM64 · userdebug",
+                    };
+                    status_badge(ui, badge_txt, ACCENT, ACCENT_TINT, ACCENT);
                 });
             });
         });
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            if segmented_control(
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let mut changed = segmented_control(
                 ui,
                 &mut self.selected_api,
                 &[
@@ -2646,7 +2660,16 @@ impl ValkyrLauncher {
                     (35, "Android 15"),
                     (36, "Android 16"),
                 ],
-            ) {
+            );
+            changed |= segmented_control(
+                ui,
+                &mut self.selected_flavor,
+                &[
+                    (ImageFlavor::PlayStore, "Google Play"),
+                    (ImageFlavor::GoogleApis, "Clean (No Play Store)"),
+                ],
+            );
+            if changed {
                 self.save_settings();
             }
         });
@@ -2654,8 +2677,12 @@ impl ValkyrLauncher {
         ui.add_space(12.0);
 
         // --- Primary Instance Action Surface + Multi-Instance Manager ---
-        let is_installed = self.inv_cache.is_installed(self.selected_api);
-        let root_state = self.inv_cache.root_status(self.selected_api);
+        let is_installed = self
+            .inv_cache
+            .is_installed(self.selected_api, self.selected_flavor);
+        let root_state = self
+            .inv_cache
+            .root_status(self.selected_api, self.selected_flavor);
         let root_active = self.root_busy.load(Ordering::Acquire);
         let running_count = self.instances.iter().filter(|i| !i.is_stopping()).count();
         let (w, h) = self.resolution.dims(self.landscape);
@@ -2800,16 +2827,27 @@ impl ValkyrLauncher {
                     {
                         self.open_adb_shell_port(None);
                     }
-                } else if action_button(
-                    ui,
-                    Some(IconKind::Download),
-                    &format!("Download Android {}", api_to_android_ver(self.selected_api)),
-                    BtnStyle::Primary,
-                    !dl_active,
-                )
-                .clicked()
-                {
-                    self.start_download_android(self.selected_api, self.selected_flavor);
+                } else {
+                    let dl_lbl = match self.selected_flavor {
+                        ImageFlavor::PlayStore => {
+                            format!("Download Android {}", api_to_android_ver(self.selected_api))
+                        }
+                        ImageFlavor::GoogleApis => format!(
+                            "Download Android {} (Clean)",
+                            api_to_android_ver(self.selected_api)
+                        ),
+                    };
+                    if action_button(
+                        ui,
+                        Some(IconKind::Download),
+                        &dl_lbl,
+                        BtnStyle::Primary,
+                        !dl_active,
+                    )
+                    .clicked()
+                    {
+                        self.start_download_android(self.selected_api, self.selected_flavor);
+                    }
                 }
             });
 
@@ -3090,27 +3128,46 @@ impl ValkyrLauncher {
         // --- System Image Library (Clean Hairline-Divided List — Zero Nested Cards) ---
         surface_card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new("System Images")
-                    .font(bold_font(14.0))
-                    .color(TEXT_PRIMARY),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("System Images")
+                        .font(bold_font(14.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("· {}", self.selected_flavor.short_label()))
+                        .font(body_font(12.5))
+                        .color(TEXT_MUTED),
+                );
+            });
             ui.add_space(8.0);
 
-            let rows: &[(u32, ImageFlavor, &str)] = &[
-                (34, ImageFlavor::PlayStore, "Recommended for mobile games · Play Store + ARM64 + Vulkan 1.4"),
-                (30, ImageFlavor::PlayStore, "Lowest RAM footprint · Android 11 + Play Store + ARM64 & 32-bit ARM"),
-                (32, ImageFlavor::PlayStore, "Ultra-light gaming profile · Android 12L + Play Store + ARM64 & 32-bit ARM"),
-                (33, ImageFlavor::PlayStore, "Balanced RAM footprint · Android 13 + Play Store + ARM64 & 32-bit ARM"),
-                (35, ImageFlavor::PlayStore, "Android 15 desktop windowing · Play Store + ARM64"),
-                (36, ImageFlavor::PlayStore, "Android 16 latest · Play Store + ARM64"),
-            ];
+            let flavor = self.selected_flavor;
+            let rows: &[(u32, &str)] = match flavor {
+                ImageFlavor::PlayStore => &[
+                    (34, "Recommended for mobile games · Play Store + ARM64 + Vulkan 1.4"),
+                    (30, "Lowest RAM footprint · Android 11 + Play Store + ARM64 & 32-bit ARM"),
+                    (32, "Ultra-light gaming profile · Android 12L + Play Store + ARM64 & 32-bit ARM"),
+                    (33, "Balanced RAM footprint · Android 13 + Play Store + ARM64 & 32-bit ARM"),
+                    (35, "Android 15 desktop windowing · Play Store + ARM64"),
+                    (36, "Android 16 latest · Play Store + ARM64"),
+                ],
+                ImageFlavor::GoogleApis => &[
+                    (34, "Cleaner ROM · No Play Store · ARM64 + Vulkan 1.4 · userdebug adb root"),
+                    (30, "Lowest RAM clean ROM · Android 11 · No Play Store · ARM64 & 32-bit ARM"),
+                    (32, "Ultra-light clean ROM · Android 12L · No Play Store · ARM64 & 32-bit ARM"),
+                    (33, "Balanced clean ROM · Android 13 · No Play Store · ARM64 & 32-bit ARM"),
+                    (35, "Clean Android 15 · No Play Store · ARM64 + userdebug"),
+                    (36, "Clean Android 16 latest · No Play Store · ARM64 + userdebug"),
+                ],
+            };
 
-            for (idx, &(api, flavor, desc)) in rows.iter().enumerate() {
+            for (idx, &(api, desc)) in rows.iter().enumerate() {
                 if idx > 0 {
                     hairline(ui);
                 }
-                let installed = self.inv_cache.is_installed(api);
+                let installed = self.inv_cache.is_installed(api, flavor);
                 let selected = self.selected_api == api && self.selected_flavor == flavor;
 
                 Frame::NONE

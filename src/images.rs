@@ -29,42 +29,74 @@ const REPO_HOST: &str = "dl.google.com";
 const PLAYSTORE_BASE_PATH: &str = "/android/repository/sys-img/google_apis_playstore/";
 const PLAYSTORE_MANIFEST_PATH: &str =
     "/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml";
+const GOOGLE_APIS_BASE_PATH: &str = "/android/repository/sys-img/google_apis/";
+const GOOGLE_APIS_MANIFEST_PATH: &str = "/android/repository/sys-img/google_apis/sys-img2-3.xml";
 const TOOLS_BASE_PATH: &str = "/android/repository/";
 const TOOLS_MANIFEST_PATH: &str = "/android/repository/repository2-3.xml";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageFlavor {
     PlayStore,
+    /// Official `google_apis` x86_64 userdebug image: no Play Store bloat, full ARM64 `libndk_translation`, built-in `adb root`.
+    GoogleApis,
 }
 
 impl ImageFlavor {
     pub fn repo_base_path(self) -> &'static str {
         match self {
             Self::PlayStore => PLAYSTORE_BASE_PATH,
+            Self::GoogleApis => GOOGLE_APIS_BASE_PATH,
         }
     }
 
     pub fn manifest_path(self) -> &'static str {
         match self {
             Self::PlayStore => PLAYSTORE_MANIFEST_PATH,
+            Self::GoogleApis => GOOGLE_APIS_MANIFEST_PATH,
         }
     }
 
     pub fn dir_slug(self) -> &'static str {
         match self {
             Self::PlayStore => "playstore-x86_64",
+            Self::GoogleApis => "google-apis-x86_64",
         }
     }
 
     pub fn sdk_tag(self) -> &'static str {
         match self {
             Self::PlayStore => "google_apis_playstore",
+            Self::GoogleApis => "google_apis",
+        }
+    }
+
+    pub fn avd_slug(self) -> &'static str {
+        match self {
+            Self::PlayStore => "playstore",
+            Self::GoogleApis => "clean",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::PlayStore => "Google Play + ARM64",
+            Self::GoogleApis => "Clean · No Play Store + ARM64",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PlayStore => "Google Play",
+            Self::GoogleApis => "Clean (No Play Store)",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "playstore" | "play" | "google_apis_playstore" => Some(Self::PlayStore),
+            "clean" | "google_apis" | "google-apis" | "googleapis" | "no-playstore"
+            | "noplaystore" => Some(Self::GoogleApis),
+            _ => None,
         }
     }
 }
@@ -593,6 +625,14 @@ pub fn parse_manifest(xml: &str, flavor: ImageFlavor) -> Vec<AndroidImageEntry> 
             continue;
         };
         if !(30..=36).contains(&api_level) {
+            continue;
+        }
+        // Require the exact standard 4 KB x86_64 package path for this flavor (skips `ps16k` & minor `36.1`).
+        let expected_path = format!(
+            "path=\"system-images;android-{api_level};{};x86_64\"",
+            flavor.sdk_tag()
+        );
+        if !header.contains(&expected_path) {
             continue;
         }
 

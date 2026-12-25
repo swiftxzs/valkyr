@@ -52,10 +52,12 @@ fn print_help() {
            --launcher                  Explicitly open the Valkyr Launcher GUI\n\
            --demo-window               Open built-in WHPX + Direct3D 11 DXGI Flip-Model hardware demo\n\
            --probe                     Check WHPX, XApic, GPU/Vulkan/gfxstream, ADB, and Android images\n\
-           --list-android              Fetch official Google Play Store + ARM64 (Android 11–16) x86_64 image catalog\n\
-           --download-android <30..36> Download & extract official Android 11–16 Google Play + ARM64 x86_64 image\n\
+           --list-android              Fetch official Android 11–16 x86_64 image catalog (add --clean for No Play Store)\n\
+           --download-android <30..36> Download & extract official Android 11–16 x86_64 image (use --clean for No Play Store)\n\
            --install-gpu-runtime       Download official Windows WHPX + gfxstream Vulkan/ANGLE 3D runtime\n\
-           --android <30..36>          Boot an installed Android 11–16 Google Play + ARM64 x86_64 image\n\
+           --android <30..36>          Boot an installed Android 11–16 x86_64 image\n\
+           --flavor <playstore|clean>  ROM flavor: 'playstore' (default) or 'clean' (google_apis, no Play Store + ARM64 + adb root)\n\
+           --clean                     Shorthand for --flavor clean (official google_apis, no Play Store + ARM64 + userdebug)\n\
            --gpu-3d                    Use full Vulkan gfxstream 3D Home Screen runtime (with --android)\n\
            --gaming                    Gaming preset: Play Store + ARM64, 4 GB RAM, 6 vCPUs, 120 FPS, 1600×900, keymapper ON\n\
            --debloat                   Optimize a running Android instance for gaming (disables ~30 bloat apps + 0x animations)\n\
@@ -118,9 +120,15 @@ fn run_probe() -> Result<(), String> {
         Some(b) => println!("External 3D VMM        : {:?} ({})", b.kind, b.path.display()),
         None => println!("External 3D VMM        : none (using built-in Rust WHPX VMM)"),
     }
-    for api in [30u32, 32, 33, 34, 35, 36] {
-        if let Some(img) = images::find_installed_image_flavor(api, images::ImageFlavor::PlayStore) {
-            println!("Installed Android {api} PS: {}", img.dir.display());
+    for flavor in [images::ImageFlavor::PlayStore, images::ImageFlavor::GoogleApis] {
+        let tag = match flavor {
+            images::ImageFlavor::PlayStore => "PS   ",
+            images::ImageFlavor::GoogleApis => "Clean",
+        };
+        for api in [30u32, 32, 33, 34, 35, 36] {
+            if let Some(img) = images::find_installed_image_flavor(api, flavor) {
+                println!("Installed Android {api} {tag}: {}", img.dir.display());
+            }
         }
     }
     Ok(())
@@ -218,6 +226,7 @@ fn real_main() -> Result<(), String> {
     let mut root_magisk_api: Option<u32> = None;
     let mut unroot_api: Option<u32> = None;
     let mut fps_opt: Option<u32> = None;
+    let mut selected_flavor = images::ImageFlavor::PlayStore;
     let mut device_profile = android::DeviceProfile::RogPhone8;
     let mut input_mode_opt: Option<keymapper::InputMode> = None;
     let mut hud_on = true;
@@ -249,7 +258,16 @@ fn real_main() -> Result<(), String> {
             "--list-android" => list_android = true,
             "--install-gpu-runtime" => install_gpu_rt = true,
             "--gpu-3d" => force_gpu_3d = true,
-            "--playstore" => {} // All Valkyr images are Google Play + ARM64
+            "--playstore" => selected_flavor = images::ImageFlavor::PlayStore,
+            "--clean" => selected_flavor = images::ImageFlavor::GoogleApis,
+            "--flavor" => {
+                let v = args
+                    .next()
+                    .ok_or("--flavor requires 'playstore' or 'clean'")?;
+                selected_flavor = images::ImageFlavor::parse_str(&v).ok_or_else(|| {
+                    format!("Unknown --flavor '{v}' (use: playstore | clean)")
+                })?;
+            }
             "--cold-boot" => cold_boot = true,
             "--debloat" => do_debloat = true,
             "--restore-bloat" => do_restore_bloat = true,
@@ -393,8 +411,11 @@ fn real_main() -> Result<(), String> {
     }
 
     if list_android {
-        println!("Official Google Play Store + ARM64 (libndk_translation) x86_64 Images (Android 11–16):");
-        for e in images::fetch_catalog(images::ImageFlavor::PlayStore)? {
+        println!(
+            "Official {} (libndk_translation) x86_64 Images (Android 11–16):",
+            selected_flavor.label()
+        );
+        for e in images::fetch_catalog(selected_flavor)? {
             println!(
                 "  API {:<2} | {:<40} | {:>7.1} MiB | {}",
                 e.api_level,
@@ -403,8 +424,13 @@ fn real_main() -> Result<(), String> {
                 e.zip_filename
             );
         }
+        let flag = if selected_flavor == images::ImageFlavor::GoogleApis {
+            " --clean"
+        } else {
+            ""
+        };
         println!(
-            "\nRecommended for mobile gaming:\n  valkyr --download-android 34\n  valkyr --android 34 --gaming"
+            "\nRecommended for mobile gaming:\n  valkyr --download-android 34{flag}\n  valkyr --android 34{flag} --gaming"
         );
         return Ok(());
     }
@@ -419,7 +445,7 @@ fn real_main() -> Result<(), String> {
     }
 
     if let Some(api) = download_api {
-        let flavor = images::ImageFlavor::PlayStore;
+        let flavor = selected_flavor;
         let installed = images::download_and_extract(api, flavor)?;
         println!(
             "Installed Android API {api} [{}]:\n  Kernel : {}\n  System : {}",
@@ -478,25 +504,43 @@ fn real_main() -> Result<(), String> {
     }
 
     if let Some(api) = root_magisk_api {
-        let installed = images::find_installed_image(api).ok_or_else(|| {
-            format!("Android API {api} is not downloaded yet. Run: valkyr --download-android {api}")
+        let flavor = selected_flavor;
+        let installed = images::find_installed_image_flavor(api, flavor).ok_or_else(|| {
+            let flag = if flavor == images::ImageFlavor::GoogleApis {
+                " --clean"
+            } else {
+                ""
+            };
+            format!(
+                "Android API {api} ({}) is not downloaded yet. Run: valkyr --download-android {api}{flag}",
+                flavor.short_label()
+            )
         })?;
         // Only target a running emulator whose guest SDK matches `api` (never patch/install on wrong API!).
         let running = adb::find_running_emulator_for_api(api);
-        let msg =
-            magisk::root_image_with_magisk(&installed, api, running.as_deref(), |phase, _, _| {
+        let msg = magisk::root_image_with_magisk(
+            &installed,
+            api,
+            flavor,
+            running.as_deref(),
+            |phase, _, _| {
                 println!("  {phase}");
-            })?;
+            },
+        )?;
         println!("{msg}");
         return Ok(());
     }
 
     if let Some(api) = unroot_api {
-        let installed = images::find_installed_image(api).ok_or_else(|| {
-            format!("Android API {api} is not downloaded yet.")
+        let flavor = selected_flavor;
+        let installed = images::find_installed_image_flavor(api, flavor).ok_or_else(|| {
+            format!(
+                "Android API {api} ({}) is not downloaded yet.",
+                flavor.short_label()
+            )
         })?;
         let running = adb::find_running_emulator_for_api(api);
-        let msg = magisk::unroot_image(&installed, api, running.as_deref())?;
+        let msg = magisk::unroot_image(&installed, api, flavor, running.as_deref())?;
         println!("{msg}");
         return Ok(());
     }
@@ -512,10 +556,16 @@ fn real_main() -> Result<(), String> {
     let mut mode_label = String::from("WHPX + DXGI Flip-Model");
 
     if let Some(api) = boot_api {
-        let flavor = images::ImageFlavor::PlayStore;
+        let flavor = selected_flavor;
         let installed = images::find_installed_image_flavor(api, flavor).ok_or_else(|| {
+            let flag = if flavor == images::ImageFlavor::GoogleApis {
+                " --clean"
+            } else {
+                ""
+            };
             format!(
-                "Android API {api} Google Play + ARM64 image is not downloaded yet.\nRun: valkyr --download-android {api}"
+                "Android API {api} ({}) image is not downloaded yet.\nRun: valkyr --download-android {api}{flag}",
+                flavor.label()
             )
         })?;
 
@@ -641,11 +691,7 @@ fn real_main() -> Result<(), String> {
             let km_swap = std::sync::Arc::new(std::sync::Mutex::new(None));
 
             if is_gfxstream {
-                let avd_name = if instance_slot <= 1 {
-                    format!("valkyr_api{api}_playstore")
-                } else {
-                    format!("valkyr_api{api}_playstore_i{instance_slot}")
-                };
+                let avd_name = android::avd_name_for(api, flavor, instance_slot);
                 let avd_dir = images::valkyr_data_dir()
                     .join("avd")
                     .join(format!("{avd_name}.avd"));
@@ -1219,6 +1265,57 @@ mod tests {
         }];
         assert!(virtio::queue::collect_readable(&bad_chain, &mem).is_empty());
         assert!(SharedFramebuffer::new(0, 100).is_err());
+    }
+
+    #[test]
+    fn google_apis_clean_flavor_manifest_and_avd_naming() {
+        let sample = r#"
+        <remotePackage path="system-images;android-34;google_apis;x86_64">
+          <type-details><api-level>34</api-level><abi>x86_64</abi></type-details>
+          <display-name>Google APIs Intel x86_64 Atom System Image</display-name>
+          <archives><archive><complete><size>1563000000</size><url>x86_64-34_r14.zip</url></complete></archive></archives>
+        </remotePackage>
+        <remotePackage path="system-images;android-35;google_apis_ps16k;x86_64">
+          <type-details><api-level>35</api-level><abi>x86_64</abi></type-details>
+          <archives><archive><complete><size>1700000000</size><url>x86_64-35_ps16k.zip</url></complete></archive></archives>
+        </remotePackage>
+        <remotePackage path="system-images;android-36.1;google_apis;x86_64">
+          <type-details><api-level>36</api-level><abi>x86_64</abi></type-details>
+          <archives><archive><complete><size>1700000000</size><url>x86_64-36_1.zip</url></complete></archive></archives>
+        </remotePackage>
+        <remotePackage path="system-images;android-36;google_apis;x86_64">
+          <type-details><api-level>36</api-level><abi>x86_64</abi></type-details>
+          <archives><archive><complete><size>1750000000</size><url>x86_64-36_r02.zip</url></complete></archive></archives>
+        </remotePackage>
+        "#;
+        let list = images::parse_manifest(sample, images::ImageFlavor::GoogleApis);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].api_level, 34);
+        assert_eq!(list[0].flavor, images::ImageFlavor::GoogleApis);
+        assert_eq!(list[0].zip_filename, "x86_64-34_r14.zip");
+        assert_eq!(list[1].api_level, 36);
+        assert_eq!(list[1].zip_filename, "x86_64-36_r02.zip");
+
+        assert_eq!(
+            images::ImageFlavor::parse_str("clean"),
+            Some(images::ImageFlavor::GoogleApis)
+        );
+        assert_eq!(
+            images::ImageFlavor::parse_str("playstore"),
+            Some(images::ImageFlavor::PlayStore)
+        );
+        assert_eq!(
+            android::avd_name_for(34, images::ImageFlavor::PlayStore, 1),
+            "valkyr_api34_playstore"
+        );
+        assert_eq!(
+            android::avd_name_for(34, images::ImageFlavor::GoogleApis, 1),
+            "valkyr_api34_clean"
+        );
+        assert_eq!(
+            android::avd_name_for(34, images::ImageFlavor::GoogleApis, 2),
+            "valkyr_api34_clean_i2"
+        );
     }
 
     #[test]

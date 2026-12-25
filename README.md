@@ -39,7 +39,7 @@
 
 | Area | Key Capabilities | Highlights |
 | --- | --- | --- |
-| **Android Instances & Resumable Downloads** | Switch between **Android 11, 12L, 13, 14, 15, and 16** with **Google Play + ARM64** (`libndk_translation`, including 32-bit ARM on Android 11–13), stall-proof HTTP `Range` auto-resuming downloads with live MiB/s speed &amp; ETA, and Cancel/Resume support. Run **multiple Android windows simultaneously** on auto-assigned ports (`5554`, `5556`, ...), drag-and-drop `.apk` files straight onto the window to install, and persist all settings automatically in `settings.cfg`. | `Multi-Instance` · `Auto-Resume` |
+| **Android Instances & Resumable Downloads** | Switch between **Android 11, 12L, 13, 14, 15, and 16** in **Google Play + ARM64** or **Clean · No Play Store + ARM64 (`google_apis` `userdebug` with `adb root`)** (`libndk_translation`, including 32-bit ARM on Android 11–13), stall-proof HTTP `Range` auto-resuming downloads with live MiB/s speed &amp; ETA, and Cancel/Resume support. Run **multiple Android windows simultaneously** on auto-assigned ports (`5554`, `5556`, ...), drag-and-drop `.apk` files straight onto the window to install, and persist all settings automatically in `settings.cfg`. | `Multi-Instance` · `Clean ROM` |
 | **1-Click Magisk Root & Spoofer** | Built-in **1-click Magisk (`v31.1`) Root & lossless Unroot** for Android 11–16: automatically downloads official `Magisk.apk`, backs up `ramdisk.img.orig`, patches `ramdisk.img` (preserving Play Store, `libndk_translation`, and AVB `system.img`), installs Magisk Manager, and unlocks **`resetprop`** system-wide spoofing for flagship gaming phones (**ROG Phone 8 Pro**, **S24 Ultra**, **RedMagic 9 Pro**, **OnePlus 12**, **Pixel 8 Pro**). | `Magisk v31.1` · `1-Click Unroot` |
 | **Performance, Rotation & Hidden Console** | Tune `2–8` vCPUs, `2–8 GB` RAM, **`720p–4K`** (with auto DPI scaling), **60 / 120 / 165 / 240 FPS**, live **Portrait / Landscape rotation (`F11`)**, and **Quick-Boot (~4s)**. Forces Windows High-Performance discrete GPU + P-core priority + Android Sustained Max Performance + 1-click reversible Gaming Debloat. Launches with **zero popup terminal/CMD window** while streaming emulator logs to a **live toggleable Console drawer** in the footer, grouping launcher &amp; Android windows under one unified taskbar icon. | `Up to 4K · 240 FPS` · `Unified Taskbar Icon` |
 | **3-Mode Input, FPS Lock, MOBA & Runner** | Switch live (`F8` or 1-click) between **`Joystick`** (`FPS`, `MOBA`, `Action`, and **`Runner`** flick-swipes for Subway Surfers), **`External KB`** (physical USB/BT hardware keyboard via Linux `EV_KEY`), and **`Manual`**. Includes **True FPS Cursor-Lock + Left-Click Fire (`~`)**, **MOBA Skill-Shot Aiming**, **click-through HUD (`F10`)**, and full **Keymap Studio** rebinding. | `FPS / MOBA / Runner` · `External KB` |
@@ -77,7 +77,7 @@
 - Vulkan-capable GPU (verified on **NVIDIA GeForce RTX 5070 Laptop GPU · Vulkan 1.4.357**)
 
 ### Quick start (Windows Installer or Portable)
-1. Download **[`Valkyr-0.5.0.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB per-user Windows installer — no UAC needed, adds Start Menu & Desktop shortcuts + `PATH`) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
+1. Download **[`Valkyr-0.5.1.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB per-user Windows installer — no UAC needed, adds Start Menu & Desktop shortcuts + `PATH`) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
 2. Open **Valkyr** from the Start Menu or Desktop shortcut (zero console window flash).
 3. Click **Install 3D Runtime** (one-time) and **Download** on **Android 14 · Google Play + ARM64** (recommended) or **Android 11 / 12L** (lowest RAM + 32-bit ARM support).
 4. Click **Launch Android** — use **Gaming Debloat** for smoother frame pacing, **Root (Magisk)** for 1-click Magisk v31.1 root + Zygisk + `resetprop` spoofing, or click **Console** in the footer to toggle live emulator logs.
@@ -103,12 +103,14 @@ cargo build --release
 # List official Android 11–16 Google Play + ARM64 images
 .\valkyr.exe --list-android
 
-# Download Android 14 Play Store + ARM64 and install the Vulkan 3D runtime
+# Download Android 14 (Google Play + ARM64, or add --clean for No Play Store + ARM64 userdebug)
 .\valkyr.exe --download-android 34
+.\valkyr.exe --download-android 34 --clean
 .\valkyr.exe --install-gpu-runtime
 
 # Launch Playable Gaming Mode directly (6 vCPUs, 4 GB RAM, 120 FPS, Quick-Boot, WASD + Mouse-Look)
 .\valkyr.exe --android 34 --gaming --fps 120
+.\valkyr.exe --android 34 --clean --gaming --fps 120
 
 # Optimize & debloat a running Android instance for gaming (reversible with --restore-bloat)
 .\valkyr.exe --debloat

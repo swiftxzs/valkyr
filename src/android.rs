@@ -215,8 +215,18 @@ pub fn detect_external_vmm() -> Option<DetectedBackend> {
     None
 }
 
+/// Canonical AVD directory name (without `.avd`) for a given Android API, ROM flavor, and slot.
+pub fn avd_name_for(api_level: u32, flavor: ImageFlavor, instance_slot: u32) -> String {
+    let base = format!("valkyr_api{api_level}_{}", flavor.avd_slug());
+    if instance_slot <= 1 {
+        base
+    } else {
+        format!("{base}_i{instance_slot}")
+    }
+}
+
 /// Provision a self-contained AVD folder in `%LOCALAPPDATA%\Valkyr\avd\`
-/// backed by `installed` (Google Play Store + ARM64 `libndk_translation`)
+/// backed by `installed` (Google Play Store or Clean Google APIs + ARM64 `libndk_translation`)
 /// and build the official Google Android Emulator WHPX + Vulkan launch command.
 pub fn build_gfxstream_avd_command(
     emulator_exe: &Path,
@@ -228,21 +238,12 @@ pub fn build_gfxstream_avd_command(
     let sdk_root = valkyr_data_dir().join("sdk");
     let avd_home = valkyr_data_dir().join("avd");
     let flavor_tag = opts.flavor.sdk_tag();
-    let base_avd = match opts.flavor {
-        ImageFlavor::PlayStore => format!("valkyr_api{}_playstore", opts.api_level),
-    };
-    let avd_name = if opts.instance_slot <= 1 {
-        base_avd.clone()
-    } else {
-        format!("{base_avd}_i{}", opts.instance_slot)
-    };
+    let avd_name = avd_name_for(opts.api_level, opts.flavor, opts.instance_slot);
     let avd_dir = avd_home.join(format!("{avd_name}.avd"));
 
     // Seamlessly migrate legacy `droidvm_api*` AVD folders so existing Play Store logins & games stay intact.
-    if opts.instance_slot <= 1 && !avd_dir.exists() {
-        let legacy_name = match opts.flavor {
-            ImageFlavor::PlayStore => format!("droidvm_api{}_playstore", opts.api_level),
-        };
+    if opts.instance_slot <= 1 && opts.flavor == ImageFlavor::PlayStore && !avd_dir.exists() {
+        let legacy_name = format!("droidvm_api{}_playstore", opts.api_level);
         let legacy_dir = avd_home.join(format!("{legacy_name}.avd"));
         let legacy_ini = avd_home.join(format!("{legacy_name}.ini"));
         if legacy_dir.exists() && fs::rename(&legacy_dir, &avd_dir).is_ok() {
@@ -298,6 +299,7 @@ pub fn build_gfxstream_avd_command(
     let skin_spec = format!("{lcd_w}x{lcd_h}");
     let tag_display = match opts.flavor {
         ImageFlavor::PlayStore => "Google Play",
+        ImageFlavor::GoogleApis => "Google APIs",
     };
 
     let dp = opts.device_profile;
