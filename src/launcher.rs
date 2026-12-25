@@ -17,7 +17,7 @@ use crate::images::{
     find_installed_image_flavor, install_gpu_runtime_with_progress,
 };
 use crate::keymapper::{
-    KeymapProfile, load_or_create_profile, save_profile, spawn_keymapper, vk_to_name,
+    InputMode, KeymapProfile, load_or_create_profile, save_profile, spawn_keymapper, vk_to_name,
 };
 use crate::whpx;
 use eframe::egui::{
@@ -26,7 +26,7 @@ use eframe::egui::{
 };
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -125,7 +125,6 @@ enum KeymapChoice {
     Fps,
     Moba,
     Action,
-    Off,
 }
 
 impl KeymapChoice {
@@ -134,25 +133,14 @@ impl KeymapChoice {
             Self::Fps => "FPS",
             Self::Moba => "MOBA",
             Self::Action => "Action",
-            Self::Off => "Off",
         }
     }
 
-    fn summary(self) -> &'static str {
+    fn slug(self) -> &'static str {
         match self {
-            Self::Fps => "FPS (WASD + Mouse-Look)",
-            Self::Moba => "MOBA (WASD + Skills)",
-            Self::Action => "Action RPG",
-            Self::Off => "Keymap Off",
-        }
-    }
-
-    fn slug(self) -> Option<&'static str> {
-        match self {
-            Self::Fps => Some("fps"),
-            Self::Moba => Some("moba"),
-            Self::Action => Some("action"),
-            Self::Off => None,
+            Self::Fps => "fps",
+            Self::Moba => "moba",
+            Self::Action => "action",
         }
     }
 }
@@ -262,6 +250,8 @@ struct DroidVmLauncher {
     resolution: ResolutionPreset,
     landscape: bool,
     quick_boot: bool,
+    input_mode: InputMode,
+    live_input_mode: Arc<AtomicU8>,
     keymap_choice: KeymapChoice,
     // Running Android process
     running: Option<RunningInstance>,
@@ -322,6 +312,8 @@ impl DroidVmLauncher {
             resolution: ResolutionPreset::Hd900,
             landscape: true,
             quick_boot: true,
+            input_mode: InputMode::Joystick,
+            live_input_mode: Arc::new(AtomicU8::new(InputMode::Joystick as u8)),
             keymap_choice: KeymapChoice::Fps,
             running: None,
             download: Arc::new(Mutex::new(DownloadState {
@@ -557,22 +549,27 @@ impl DroidVmLauncher {
         match cmd.spawn() {
             Ok(child) => {
                 let km_stop = Arc::new(AtomicBool::new(false));
-                let km_handle = if let Some(slug) = self.keymap_choice.slug() {
-                    match load_or_create_profile(slug) {
-                        Ok((prof, path)) => {
-                            self.log(format!(
-                                "Keymapper '{}' armed · F8 pause · F9 hot-reload",
-                                prof.name
-                            ));
-                            Some(spawn_keymapper(prof, path, console_port, km_stop.clone()))
-                        }
-                        Err(e) => {
-                            self.log(format!("Keymap load warning: {e}"));
-                            None
-                        }
+                self.live_input_mode
+                    .store(self.input_mode as u8, Ordering::Release);
+                let km_handle = match load_or_create_profile(self.keymap_choice.slug()) {
+                    Ok((prof, path)) => {
+                        self.log(format!(
+                            "Input connector armed: {} (preset '{}') · F8 cycle Joystick/External/Manual · F9 reload",
+                            self.input_mode.label(),
+                            prof.name
+                        ));
+                        Some(spawn_keymapper(
+                            prof,
+                            path,
+                            console_port,
+                            self.live_input_mode.clone(),
+                            km_stop.clone(),
+                        ))
                     }
-                } else {
-                    None
+                    Err(e) => {
+                        self.log(format!("Keymap load warning: {e}"));
+                        None
+                    }
                 };
 
                 self.log(format!(
@@ -1167,6 +1164,13 @@ impl eframe::App for DroidVmLauncher {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_running();
 
+        // Sync live mode changes triggered in-game by F8 back into the Launcher UI.
+        let live_mode = InputMode::from_u8(self.live_input_mode.load(Ordering::Acquire));
+        if self.running.is_some() && live_mode != self.input_mode {
+            self.input_mode = live_mode;
+            self.log(format!("Input mode switched -> {}", self.input_mode.label()));
+        }
+
         if !self.dark_chrome_applied
             && let Some(hwnd) = find_launcher_hwnd()
         {
@@ -1331,7 +1335,11 @@ impl eframe::App for DroidVmLauncher {
                         ui.label(RichText::new("Reload Keymap").font(body_font(11.0)).color(TEXT_MUTED));
                         keycap(ui, "F9");
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Pause Keymap").font(body_font(11.0)).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new("Cycle Joystick / External / Manual")
+                                .font(body_font(11.0))
+                                .color(TEXT_MUTED),
+                        );
                         keycap(ui, "F8");
                     });
                 });
@@ -1485,7 +1493,8 @@ impl DroidVmLauncher {
                 );
                 ui.add_space(8.0);
                 if is_running_selected {
-                    status_badge(ui, "Running", ACCENT, ACCENT_TINT, ACCENT);
+                    let run_lbl = format!("Running · {}", self.input_mode.label());
+                    status_badge(ui, &run_lbl, ACCENT, ACCENT_TINT, ACCENT);
                 } else if is_installed {
                     status_badge(ui, "Ready", ACCENT, ACCENT_TINT, ACCENT);
                 } else {
@@ -1501,14 +1510,15 @@ impl DroidVmLauncher {
             ui.add_space(5.0);
             ui.label(
                 RichText::new(format!(
-                    "API {}  ·  {} vCPUs  ·  {} GB RAM  ·  {} FPS  ·  {}×{}  ·  {}  ·  {}",
+                    "API {}  ·  {} vCPUs  ·  {} GB RAM  ·  {} FPS  ·  {}×{}  ·  Input: {} ({})  ·  {}",
                     self.selected_api,
                     self.cpus,
                     self.ram_gb,
                     self.fps,
                     w,
                     h,
-                    self.keymap_choice.summary(),
+                    self.input_mode.label(),
+                    self.keymap_choice.label(),
                     if self.quick_boot { "Quick-Boot" } else { "Cold Boot" }
                 ))
                 .font(mono_font(11.5))
@@ -1667,7 +1677,7 @@ impl DroidVmLauncher {
                         &[(true, "Landscape"), (false, "Portrait")],
                     );
 
-                    row_lbl(ui, "Keymapper");
+                    row_lbl(ui, "Keymap Preset");
                     segmented_control(
                         ui,
                         &mut self.keymap_choice,
@@ -1675,7 +1685,6 @@ impl DroidVmLauncher {
                             (KeymapChoice::Fps, KeymapChoice::Fps.label()),
                             (KeymapChoice::Moba, KeymapChoice::Moba.label()),
                             (KeymapChoice::Action, KeymapChoice::Action.label()),
-                            (KeymapChoice::Off, KeymapChoice::Off.label()),
                         ],
                     );
                     ui.end_row();
@@ -1686,8 +1695,28 @@ impl DroidVmLauncher {
                         &mut self.quick_boot,
                         &[(true, "Quick-Boot (~4s)"), (false, "Cold Boot")],
                     );
-                    ui.label("");
-                    ui.label("");
+
+                    row_lbl(ui, "Input Mode");
+                    if segmented_control(
+                        ui,
+                        &mut self.input_mode,
+                        &[
+                            (InputMode::Joystick, "Joystick"),
+                            (InputMode::Manual, "Manual"),
+                            (InputMode::External, "External KB"),
+                        ],
+                    ) {
+                        self.live_input_mode
+                            .store(self.input_mode as u8, Ordering::Release);
+                        let desc = match self.input_mode {
+                            InputMode::Joystick => "WASD touch joystick + hotkeys active",
+                            InputMode::Manual => "direct mouse touch & soft keyboard",
+                            InputMode::External => {
+                                "laptop connected as external USB/BT hardware keyboard"
+                            }
+                        };
+                        self.log(format!("Input mode -> {} ({desc})", self.input_mode.label()));
+                    }
                     ui.end_row();
                 });
         });

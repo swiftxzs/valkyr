@@ -39,7 +39,7 @@
 | --- | --- | --- |
 | **Android Instances & Switcher** | Switch between **Android 12L, 13, 14, 15, and 16** across **Google Play + ARM64** (`libndk_translation`) and clean zero-GMS **AOSP** images with live download progress bars directly from Google's official repository. | `Android 12L–16` · `ARM64 Games` |
 | **Performance & 1-Click Debloat** | Tune `2–8` vCPUs, `2–8 GB` RAM, `720p / 900p / 1080p`, **60 / 120 FPS**, Landscape/Portrait, and **Quick-Boot Snapshots (~4s restart)**. Built-in **1-Click Gaming Debloat** disables ~30 non-essential Google/phone bloat packages & sets `0x` animations while keeping Play Store & ARM64 intact (reversible anytime). | `120 FPS Vulkan` · `Reversible Debloat` |
-| **Interactive Keymap Studio** | Direct-manipulation `16:9` touch canvas — drag **WASD** joystick, **Right-Click FPS Mouse-Look**, and every hotkey badge with live crosshair coordinates. 125 Hz batched single-line evdev injection (works on non-root Play Store), dynamic slot pool (`TapSlotPool`), live portrait/landscape orientation detection, `F8` pause/release-all, and `F9` live `.cfg` hot-reload. | `10-Finger Multi-Touch` · `F9 Hot-Reload` |
+| **3-Mode Input & External KB** | Switch live (`F8` in-game or 1-click in Launcher) between **`Joystick`** (125 Hz 10-finger WASD + RMB FPS mouse-look + drag-and-drop Keymap Studio), **`External KB`** (connects your laptop keyboard directly as a physical USB/Bluetooth hardware keyboard via raw Linux `EV_KEY` scancodes with N-key rollover & auto-hides the soft IME for Minecraft/Roblox/Terraria/Termux), and **`Manual`** (direct touch & soft keyboard). | `Joystick / Manual / External KB` · `F8 Live Cycle` |
 | **Built-in Pure-Rust WHPX VMM** | Zero-driver hardware virtualization via `WinHvPlatform.dll` + `WinHvEmulation.dll`, 4-vCPU SMP with in-kernel `XApic`, full `VirtIO-PCI Modern` device bus, `VirtioVsock` host TCP `127.0.0.1:5555` ↔ guest `adbd` bridge, and a Win32 + Direct3D 11 DXGI Flip-Model presenter. | `Zero Drivers` · `1,690 Guest FPS` |
 
 ## Screenshots
@@ -107,6 +107,9 @@ cargo build --release
 .\valkyr.exe --debloat
 .\valkyr.exe --restore-bloat
 
+# Launch in External Hardware Keyboard mode (for Minecraft, Roblox, Terraria, Termux):
+.\valkyr.exe --android 34 --gaming --input-mode external
+
 # Cold boot (skip snapshot) or pick keymap preset (fps | moba | action | custom .cfg path)
 .\valkyr.exe --android 34 --gaming --cold-boot --keymap moba
 
@@ -126,7 +129,7 @@ cargo build --release
 | `W A S D` | Smooth 8-way virtual joystick (finger slot 0) |
 | `Hold Right-Click + Move` | 360° FPS camera look with auto-recenter (finger slot 1) |
 | `Space`, `Q`, `E`, `R`, `F`, `C`, `1`–`3`, `Tab`, `M` | Dynamic slot-pooled multi-touch hotkeys (slots 2–9) |
-| `F8` | Pause/resume keymapper & release all active virtual fingers |
+| `F8` | Live cycle input mode: **Joystick → External KB → Manual** (releases all active fingers/keys) |
 | `F9` | Hot-reload `.cfg` profile live without restarting Android |
 
 </details>

@@ -56,7 +56,8 @@ fn print_help() {
            --restore-bloat             Re-enable default Android apps & 1.0x animations on a running instance\n\
            --fps <60|120>              Display VSync refresh rate for --android --gpu-3d (default: 120 in gaming, 60 otherwise)\n\
            --cold-boot                 Skip Quick-Boot snapshot load/save for a clean cold boot\n\
-           --keymap <fps|moba|action|PATH>  Enable 125 Hz multi-touch WASD + Mouse-Look keymapper (F8 toggle, F9 hot-reload)\n\
+           --input-mode <joystick|manual|external>  Initial input mode (F8 cycles live in-game)\n\
+           --keymap <fps|moba|action|PATH>  Keymap profile for Joystick mode (F9 hot-reload)\n\
            --pure-rust                 Force DroidVM's built-in pure-Rust WHPX VMM (with --android)\n\
            --headless                  Run WHPX guest headless (serial console / benchmark mode)\n\
            --timeout-secs <N>          Stop headless Linux/Android guest cleanly after N seconds\n\
@@ -146,6 +147,7 @@ fn real_main() -> Result<(), String> {
     let mut do_debloat = false;
     let mut do_restore_bloat = false;
     let mut fps_opt: Option<u32> = None;
+    let mut input_mode_opt: Option<keymapper::InputMode> = None;
     let mut keymap_spec: Option<String> = None;
     let mut width_set = false;
     let mut height_set = false;
@@ -180,6 +182,15 @@ fn real_main() -> Result<(), String> {
                 gaming = true;
                 force_gpu_3d = true;
                 playstore = true;
+            }
+            "--input-mode" => {
+                let v = args
+                    .next()
+                    .ok_or("--input-mode requires joystick, manual, or external")?;
+                input_mode_opt = Some(
+                    keymapper::InputMode::parse_str(&v)
+                        .ok_or("invalid --input-mode (expected joystick, manual, or external)")?,
+                );
             }
             "--keymap" => {
                 keymap_spec = Some(
@@ -454,15 +465,27 @@ fn real_main() -> Result<(), String> {
                 ),
             };
 
-            let effective_keymap = keymap_spec.or_else(|| gaming.then(|| "fps".to_string()));
+            let effective_mode = input_mode_opt.unwrap_or(if gaming || keymap_spec.is_some() {
+                keymapper::InputMode::Joystick
+            } else {
+                keymapper::InputMode::Manual
+            });
+            let effective_keymap = keymap_spec.unwrap_or_else(|| "fps".to_string());
             let km_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let km_handle = if !headless && let Some(ref spec) = effective_keymap {
-                let (profile, cfg_path) = keymapper::load_or_create_profile(spec)?;
-                println!("  Keymap : {} ({})", profile.name, cfg_path.display());
+            let km_mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(effective_mode as u8));
+            let km_handle = if !headless {
+                let (profile, cfg_path) = keymapper::load_or_create_profile(&effective_keymap)?;
+                println!(
+                    "  Input  : {} | Keymap: {} ({})",
+                    effective_mode.label(),
+                    profile.name,
+                    cfg_path.display()
+                );
                 Some(keymapper::spawn_keymapper(
                     profile,
                     cfg_path,
                     console_port,
+                    km_mode.clone(),
                     km_stop.clone(),
                 ))
             } else {
@@ -750,6 +773,22 @@ mod tests {
         assert_eq!(pool.release(0), Some(s0));
         assert_eq!(pool.acquire(9), Some(s0)); // freed slot cleanly reused
         assert_eq!(pool.release_all().len(), 2);
+
+        // Verify 3-mode InputMode cycle (Joystick -> External -> Manual -> Joystick) & Linux EV_KEY map.
+        use keymapper::{InputMode, vk_to_linux_keycode};
+        assert_eq!(InputMode::Joystick.next(), InputMode::External);
+        assert_eq!(InputMode::External.next(), InputMode::Manual);
+        assert_eq!(InputMode::Manual.next(), InputMode::Joystick);
+        assert_eq!(InputMode::parse_str("external"), Some(InputMode::External));
+        assert_eq!(InputMode::parse_str("manual"), Some(InputMode::Manual));
+        assert_eq!(vk_to_linux_keycode(0x57), Some(17)); // W
+        assert_eq!(vk_to_linux_keycode(0x41), Some(30)); // A
+        assert_eq!(vk_to_linux_keycode(0x53), Some(31)); // S
+        assert_eq!(vk_to_linux_keycode(0x44), Some(32)); // D
+        assert_eq!(vk_to_linux_keycode(0x20), Some(57)); // SPACE
+        assert_eq!(vk_to_linux_keycode(0x0D), Some(28)); // ENTER
+        assert_eq!(vk_to_linux_keycode(0x1B), Some(1));  // ESC
+        assert_eq!(vk_to_linux_keycode(0x26), Some(103)); // UP
     }
 
     #[test]
