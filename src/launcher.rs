@@ -47,59 +47,64 @@ use windows_core::BOOL;
 /// Embedded 64×64 RGBA Valkyr 3D Titanium Crest icon (zero runtime decoder overhead).
 const VALKYR_ICON_RGBA: &[u8] = include_bytes!("../assets/valkyr_64.rgba");
 
-// --- Design Tokens (Solid Obsidian Studio + Single Emerald Signal) ---
+// --- Design Tokens (Precision Obsidian & Signal Emerald · DESIGN.md) ---
 fn bg_app() -> Color32 {
-    Color32::from_rgb(11, 13, 17)
+    Color32::from_rgb(11, 14, 19)
 }
 
 fn bg_rail() -> Color32 {
-    Color32::from_rgb(15, 18, 24)
+    Color32::from_rgb(14, 18, 24)
 }
 
 fn bg_footer() -> Color32 {
-    Color32::from_rgb(15, 18, 24)
+    Color32::from_rgb(14, 18, 24)
 }
 
 fn bg_surface() -> Color32 {
-    Color32::from_rgb(20, 24, 32)
+    Color32::from_rgb(20, 25, 34)
 }
 
 fn bg_surface_2() -> Color32 {
-    Color32::from_rgb(26, 31, 41)
+    Color32::from_rgb(27, 33, 45)
 }
 
 fn bg_surface_hover() -> Color32 {
-    Color32::from_rgb(33, 39, 52)
+    Color32::from_rgb(35, 43, 58)
 }
 
 fn bg_seg_active() -> Color32 {
-    Color32::from_rgb(39, 46, 61)
+    Color32::from_rgb(42, 52, 70)
+}
+
+fn bg_nav_active() -> Color32 {
+    Color32::from_rgb(19, 34, 34)
 }
 
 fn bg_row_selected() -> Color32 {
-    Color32::from_rgb(23, 31, 40)
+    Color32::from_rgb(22, 32, 42)
 }
 
 fn border_hairline() -> Color32 {
-    Color32::from_rgb(32, 38, 50)
+    Color32::from_rgb(34, 41, 56)
 }
 
 fn border_control() -> Color32 {
-    Color32::from_rgb(46, 54, 70)
+    Color32::from_rgb(50, 60, 79)
 }
 
 fn border_seg_active() -> Color32 {
-    Color32::from_rgb(66, 78, 100)
+    Color32::from_rgb(72, 86, 112)
 }
 
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 242, 246);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(156, 165, 183);
-const TEXT_MUTED: Color32 = Color32::from_rgb(112, 122, 142);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 244, 248);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(174, 184, 203);
+const TEXT_MUTED: Color32 = Color32::from_rgb(134, 146, 168);
 
 const ACCENT: Color32 = Color32::from_rgb(16, 185, 129);
 const ACCENT_HOVER: Color32 = Color32::from_rgb(28, 204, 144);
 const ACCENT_TINT: Color32 = Color32::from_rgb(15, 42, 34);
 const ACCENT_BORDER: Color32 = Color32::from_rgb(26, 98, 74);
+const ACCENT_TEXT_SOFT: Color32 = Color32::from_rgb(191, 234, 219);
 
 const SEMANTIC_AMBER: Color32 = Color32::from_rgb(232, 166, 48);
 const SEMANTIC_AMBER_TINT: Color32 = Color32::from_rgb(44, 34, 18);
@@ -1713,11 +1718,11 @@ fn sidebar_nav_item(
     }
     let p = ui.painter();
     if active {
-        p.rect_filled(rect, 7.0, bg_surface_2());
+        p.rect_filled(rect, 7.0, bg_nav_active());
         p.rect_stroke(
             rect,
             7.0,
-            Stroke::new(1.0_f32, border_control()),
+            Stroke::new(1.0_f32, ACCENT_BORDER),
             egui::StrokeKind::Inside,
         );
     } else if resp.hovered() {
@@ -1970,7 +1975,7 @@ impl eframe::App for ValkyrLauncher {
 
         // --- Bottom Telemetry, Activity & Toggleable Emulator Console ---
         let console_lines = self.emu_console.lock().map(|g| g.len()).unwrap_or(0);
-        let footer_h = if self.show_console { 232.0 } else { 88.0 };
+        let footer_h = if self.show_console { 226.0 } else { 74.0 };
         egui::TopBottomPanel::bottom("valkyr_footer")
             .resizable(false)
             .exact_height(footer_h)
@@ -1978,7 +1983,7 @@ impl eframe::App for ValkyrLauncher {
                 Frame::NONE
                     .fill(bg_footer())
                     .stroke(Stroke::new(1.0_f32, border_hairline()))
-                    .inner_margin(Margin::symmetric(18, 9)),
+                    .inner_margin(Margin::symmetric(18, 8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -2100,14 +2105,18 @@ impl eframe::App for ValkyrLauncher {
                         });
                 } else {
                     egui::ScrollArea::vertical()
+                        .id_salt("footer_activity_scroll")
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             if let Ok(logs) = self.logs.lock() {
-                                for line in logs.iter().rev().take(3).rev() {
-                                    ui.label(
-                                        RichText::new(line)
-                                            .font(mono_font(11.5))
-                                            .color(TEXT_SECONDARY),
+                                for line in logs.iter().rev().take(2).rev() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line)
+                                                .font(body_font(11.5))
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
                                     );
                                 }
                             }
@@ -2175,11 +2184,16 @@ impl eframe::App for ValkyrLauncher {
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(format!(
-                                        "Valkyr v{} is ready (installed: v{CURRENT_VERSION})",
+                                        "Valkyr v{} is ready",
                                         rel.version
                                     ))
                                     .font(bold_font(12.5))
                                     .color(TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new(format!("(installed: v{CURRENT_VERSION})"))
+                                        .font(body_font(12.0))
+                                        .color(ACCENT_TEXT_SOFT),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -2327,7 +2341,9 @@ impl eframe::App for ValkyrLauncher {
                     ui.add_space(12.0);
                 }
 
-                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                egui::ScrollArea::vertical()
+                    .id_salt(("central_tab_scroll", self.tab as u8))
+                    .show(ui, |ui| match self.tab {
                     NavTab::Instances => self.render_instances_tab(ui, dl_snap.0, opt_active),
                     NavTab::Keymaps => self.render_keymaps_tab(ui),
                     NavTab::Hardware => self.render_hardware_tab(ui, dl_snap.0),
@@ -2346,6 +2362,17 @@ impl ValkyrLauncher {
                     .font(bold_font(20.0))
                     .color(TEXT_PRIMARY),
             );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    status_badge(
+                        ui,
+                        "Google Play + ARM64 (libndk_translation)",
+                        ACCENT,
+                        ACCENT_TINT,
+                        ACCENT,
+                    );
+                });
+            });
         });
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -2364,13 +2391,6 @@ impl ValkyrLauncher {
             ) {
                 self.save_settings();
             }
-            status_badge(
-                ui,
-                "Google Play + ARM64 (libndk_translation)",
-                ACCENT,
-                ACCENT_TINT,
-                ACCENT,
-            );
         });
 
         ui.add_space(12.0);
@@ -2599,31 +2619,31 @@ impl ValkyrLauncher {
 
         ui.add_space(12.0);
 
-        // --- Performance, Device Spoofer & Input Configuration ---
+        // --- Instance Configuration (Grouped: Compute & Display · Input & Device) ---
         surface_card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("Performance, Device Spoofer & Input")
-                    .font(bold_font(14.0))
+                RichText::new("Compute & Display")
+                    .font(bold_font(13.5))
                     .color(TEXT_PRIMARY),
             );
             ui.add_space(8.0);
 
             let mut settings_changed = false;
-            egui::Grid::new("perf_grid_v2")
+            let row_lbl = |ui: &mut egui::Ui, text: &str| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(92.0, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(text).font(body_font(12.5)).color(TEXT_SECONDARY));
+                    },
+                );
+            };
+
+            egui::Grid::new("perf_grid_compute")
                 .num_columns(4)
                 .spacing([20.0, 8.0])
                 .show(ui, |ui| {
-                    let row_lbl = |ui: &mut egui::Ui, text: &str| {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(88.0, 32.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.label(RichText::new(text).font(body_font(12.5)).color(TEXT_SECONDARY));
-                            },
-                        );
-                    };
-
                     row_lbl(ui, "CPU Cores");
                     settings_changed |= segmented_control(
                         ui,
@@ -2671,6 +2691,53 @@ impl ValkyrLauncher {
                         }
                     }
 
+                    row_lbl(ui, "Boot Mode");
+                    settings_changed |= segmented_control(
+                        ui,
+                        &mut self.quick_boot,
+                        &[(true, "Quick-Boot (~4s)"), (false, "Cold Boot")],
+                    );
+                    ui.end_row();
+                });
+
+            ui.add_space(12.0);
+            hairline(ui);
+            ui.add_space(11.0);
+
+            ui.label(
+                RichText::new("Input & Device Spoofer")
+                    .font(bold_font(13.5))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(8.0);
+
+            egui::Grid::new("perf_grid_input")
+                .num_columns(4)
+                .spacing([20.0, 8.0])
+                .show(ui, |ui| {
+                    row_lbl(ui, "Input Mode");
+                    if segmented_control(
+                        ui,
+                        &mut self.input_mode,
+                        &[
+                            (InputMode::Joystick, "Joystick"),
+                            (InputMode::Manual, "Manual"),
+                            (InputMode::External, "External KB"),
+                        ],
+                    ) {
+                        settings_changed = true;
+                        self.live_input_mode
+                            .store(self.input_mode as u8, Ordering::Release);
+                        let desc = match self.input_mode {
+                            InputMode::Joystick => "WASD joystick + FPS cursor-lock (~) + skill-shots",
+                            InputMode::Manual => "direct mouse touch & soft keyboard",
+                            InputMode::External => {
+                                "laptop connected as external USB/BT hardware keyboard"
+                            }
+                        };
+                        self.log(format!("Input mode -> {} ({desc})", self.input_mode.label()));
+                    }
+
                     row_lbl(ui, "Keymap Preset");
                     if segmented_control(
                         ui,
@@ -2700,48 +2767,6 @@ impl ValkyrLauncher {
                     }
                     ui.end_row();
 
-                    row_lbl(ui, "Boot Mode");
-                    settings_changed |= segmented_control(
-                        ui,
-                        &mut self.quick_boot,
-                        &[(true, "Quick-Boot (~4s)"), (false, "Cold Boot")],
-                    );
-
-                    row_lbl(ui, "Input Mode");
-                    if segmented_control(
-                        ui,
-                        &mut self.input_mode,
-                        &[
-                            (InputMode::Joystick, "Joystick"),
-                            (InputMode::Manual, "Manual"),
-                            (InputMode::External, "External KB"),
-                        ],
-                    ) {
-                        settings_changed = true;
-                        self.live_input_mode
-                            .store(self.input_mode as u8, Ordering::Release);
-                        let desc = match self.input_mode {
-                            InputMode::Joystick => "WASD joystick + FPS cursor-lock (~) + skill-shots",
-                            InputMode::Manual => "direct mouse touch & soft keyboard",
-                            InputMode::External => {
-                                "laptop connected as external USB/BT hardware keyboard"
-                            }
-                        };
-                        self.log(format!("Input mode -> {} ({desc})", self.input_mode.label()));
-                    }
-                    ui.end_row();
-
-                    row_lbl(ui, "In-Game HUD");
-                    if segmented_control(
-                        ui,
-                        &mut self.hud_overlay,
-                        &[(true, "On (F10)"), (false, "Off")],
-                    ) {
-                        settings_changed = true;
-                        self.live_hud_enabled
-                            .store(self.hud_overlay, Ordering::Release);
-                    }
-
                     row_lbl(ui, "Phone Model");
                     if segmented_control(
                         ui,
@@ -2760,6 +2785,17 @@ impl ValkyrLauncher {
                             self.device_profile.friendly_name(),
                             self.device_profile.model()
                         ));
+                    }
+
+                    row_lbl(ui, "In-Game HUD");
+                    if segmented_control(
+                        ui,
+                        &mut self.hud_overlay,
+                        &[(true, "On (F10)"), (false, "Off")],
+                    ) {
+                        settings_changed = true;
+                        self.live_hud_enabled
+                            .store(self.hud_overlay, Ordering::Release);
                     }
                     ui.end_row();
                 });
@@ -3027,6 +3063,8 @@ impl ValkyrLauncher {
                         .font(bold_font(13.5))
                         .color(TEXT_PRIMARY),
                 );
+                ui.add_space(6.0);
+                status_badge(ui, "16:9 Viewport", TEXT_MUTED, bg_surface_2(), TEXT_SECONDARY);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new("Drag WASD, RMB Look, or any key badge to reposition")
@@ -3038,7 +3076,7 @@ impl ValkyrLauncher {
             ui.add_space(10.0);
 
             let avail_w = ui.available_width().clamp(360.0, 820.0);
-            let canvas_h = (avail_w * 9.0 / 16.0).clamp(240.0, 380.0);
+            let canvas_h = (avail_w * 9.0 / 16.0).clamp(230.0, 350.0);
             let (rect, resp) = ui.allocate_exact_size(
                 Vec2::new(avail_w, canvas_h),
                 Sense::click_and_drag(),
@@ -3252,15 +3290,19 @@ impl ValkyrLauncher {
             }
 
             // Hotkey tap nodes
+            let hover_pos = resp.hover_pos();
             for (i, tap) in self.editor_profile.taps.iter().enumerate() {
                 let tx = rect.left() + tap.x * rect.width();
                 let ty = rect.top() + tap.y * rect.height();
                 let active = self.dragging == Some(DragTarget::Tap(i));
                 let selected = self.selected_tap == Some(i);
+                let hovered = hover_pos.is_some_and(|p| p.distance(Pos2::new(tx, ty)) <= 24.0);
                 let key_lbl = vk_to_name(tap.vk).unwrap_or_else(|| "?".into());
                 let badge = Rect::from_center_size(Pos2::new(tx, ty), Vec2::new(44.0, 23.0));
                 let stroke_col = if active || selected {
                     ACCENT
+                } else if hovered {
+                    TEXT_PRIMARY
                 } else if tap.skill_shot {
                     Color32::from_rgb(56, 189, 248)
                 } else {
@@ -3269,7 +3311,13 @@ impl ValkyrLauncher {
                 painter.rect_filled(
                     badge,
                     5.0,
-                    if active || selected { ACCENT_TINT } else { bg_surface_2() },
+                    if active || selected {
+                        ACCENT_TINT
+                    } else if hovered {
+                        bg_surface_hover()
+                    } else {
+                        bg_surface_2()
+                    },
                 );
                 painter.rect_stroke(
                     badge,
@@ -3323,7 +3371,8 @@ impl ValkyrLauncher {
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut tap.name)
-                                .desired_width(110.0)
+                                .desired_width(126.0)
+                                .margin(Margin::symmetric(10, 7))
                                 .font(mono_font(12.0)),
                         )
                         .changed()
@@ -3494,14 +3543,19 @@ impl ValkyrLauncher {
                 }
                 ui.add_space(7.0);
                 ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(210.0, 20.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.label(RichText::new(*k).font(body_font(12.5)).color(TEXT_SECONDARY));
-                        },
+                    let (lr, _) = ui.allocate_exact_size(Vec2::new(195.0, 18.0), Sense::hover());
+                    ui.painter().text(
+                        Pos2::new(lr.left(), lr.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        *k,
+                        body_font(12.5),
+                        TEXT_SECONDARY,
                     );
-                    ui.label(RichText::new(v).font(mono_font(12.0)).color(*col));
+                    ui.add(
+                        egui::Label::new(RichText::new(v).font(mono_font(12.0)).color(*col))
+                            .truncate(),
+                    )
+                    .on_hover_text(v);
                 });
                 ui.add_space(7.0);
             }
@@ -3602,14 +3656,19 @@ impl ValkyrLauncher {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(170.0, 20.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.label(RichText::new(*k).font(body_font(12.5)).color(TEXT_SECONDARY));
-                        },
+                    let (lr, _) = ui.allocate_exact_size(Vec2::new(180.0, 18.0), Sense::hover());
+                    ui.painter().text(
+                        Pos2::new(lr.left(), lr.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        *k,
+                        body_font(12.5),
+                        TEXT_SECONDARY,
                     );
-                    ui.label(RichText::new(v).font(mono_font(11.5)).color(*col));
+                    ui.add(
+                        egui::Label::new(RichText::new(v).font(mono_font(11.5)).color(*col))
+                            .truncate(),
+                    )
+                    .on_hover_text(v);
                 });
                 ui.add_space(6.0);
             }
@@ -3719,7 +3778,7 @@ impl ValkyrLauncher {
             }
 
             ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 ui.label(
                     RichText::new("Auto-Check on Startup")
@@ -3931,8 +3990,8 @@ pub fn run_launcher() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Valkyr · Android Emulator")
-            .with_inner_size([1160.0, 740.0])
-            .with_min_inner_size([980.0, 600.0])
+            .with_inner_size([1180.0, 780.0])
+            .with_min_inner_size([980.0, 620.0])
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };

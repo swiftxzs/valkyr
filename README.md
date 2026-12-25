@@ -27,7 +27,9 @@
   <a href="#documentation">Docs</a>
 </p>
 
-![Schematic showcase of Valkyr: Google Android Emulator (WHPX + RTX Vulkan 1.4) up to 240 FPS, 3-mode input controls (Joystick, External Keyboard, Runner Swipe), and Phone Model Spoofer + Multi-Instance manager](docs/images/valkyr-showcase.svg)
+<p align="center">
+  <img src="docs/images/valkyr-demo.gif" alt="Live animated walkthrough of Valkyr — Pure-Rust Windows Android Emulator: Android 11–16 instances, toggleable Console, Keymap Studio (FPS & MOBA), Hardware & Engine diagnostics, and About auto-updater" />
+</p>
 
 **Valkyr** is a single-binary (~4 MB) native Rust Windows Android emulator with **no Electron, no bundled browser, and zero telemetry**. It pairs a fast `egui` launcher with **Google's official Android Emulator (`WHPX` + `gfxstream` Vulkan 1.4)** running unmodified Android 11–16 Google Play Store + ARM64 images — automatically forcing NVIDIA/discrete High-Performance GPU selection, P-core process priority, stripped idle peripherals, 1024 MB ART heap, and 60/120/165/240 Hz fixed performance mode.
 
@@ -48,24 +50,25 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/images/valkyr-instances.png" alt="Valkyr Instances & Performance tab" />
-      <p align="center"><strong>Instances &amp; Performance</strong> — Version switcher, 120 FPS controls, Gaming Debloat</p>
+      <img src="docs/images/valkyr-instances.png" alt="Valkyr Android Instances tab" />
+      <p align="center"><strong>Instances</strong> — Android 11–16 switcher, 1-click Magisk root, compute &amp; input controls</p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/images/valkyr-keymaps.png" alt="Valkyr Interactive Keymap Studio tab" />
-      <p align="center"><strong>Keymap Studio</strong> — Drag-and-drop WASD, RMB Look &amp; hotkey canvas</p>
+      <p align="center"><strong>Keymap Studio</strong> — Direct-manipulation 16:9 touch canvas with FPS, MOBA &amp; Runner presets</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/valkyr-hardware.png" alt="Valkyr Hardware & Engine diagnostics tab" />
+      <p align="center"><strong>Hardware &amp; Engine</strong> — Live WHPX, XApic, RTX Vulkan 1.4, and ADB diagnostics</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/images/valkyr-about.png" alt="Valkyr About & Auto-Updater tab" />
+      <p align="center"><strong>About &amp; Updates</strong> — Version info, install path, and built-in GitHub Releases auto-updater</p>
     </td>
   </tr>
 </table>
-
-<details>
-<summary><strong>Hardware &amp; Engine diagnostics screenshot</strong></summary>
-
-<p align="center">
-  <img src="docs/images/valkyr-hardware.png" alt="Valkyr Hardware & Engine diagnostics tab" />
-</p>
-
-</details>
 
 ## Get started
 
@@ -74,7 +77,7 @@
 - Vulkan-capable GPU (verified on **NVIDIA GeForce RTX 5070 Laptop GPU · Vulkan 1.4.357**)
 
 ### Quick start (Windows Installer or Portable)
-1. Download **[`Valkyr-0.4.6.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB per-user Windows installer — no UAC needed, adds Start Menu & Desktop shortcuts + `PATH`) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
+1. Download **[`Valkyr-0.4.7.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB per-user Windows installer — no UAC needed, adds Start Menu & Desktop shortcuts + `PATH`) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
 2. Open **Valkyr** from the Start Menu or Desktop shortcut (zero console window flash).
 3. Click **Install 3D Runtime** (one-time) and **Download** on **Android 14 · Google Play + ARM64** (recommended) or **Android 11 / 12L** (lowest RAM + 32-bit ARM support).
 4. Click **Launch Android** — use **Gaming Debloat** for smoother frame pacing, **Root (Magisk)** for 1-click Magisk v31.1 root + Zygisk + `resetprop` spoofing, or click **Console** in the footer to toggle live emulator logs.
@@ -178,6 +181,7 @@ cargo build --release
 | I want to… | Open |
 | --- | --- |
 | Download the latest `.msi` installer or portable `.exe` | [GitHub Releases](https://github.com/swiftxzs/valkyr/releases/latest) |
+| Read the product brief &amp; design system tokens | [PRODUCT.md](PRODUCT.md) · [DESIGN.md](DESIGN.md) |
 | Report a bug or request a game profile | [Issues](https://github.com/swiftxzs/valkyr/issues) |
 | View CI builds & checks | [GitHub Actions](https://github.com/swiftxzs/valkyr/actions) |
 

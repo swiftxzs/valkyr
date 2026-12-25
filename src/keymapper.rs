@@ -594,7 +594,7 @@ impl KeymapProfile {
                     TapBinding { name: "fire".into(), vk: 0x45, x: 0.85, y: 0.70, skill_shot: false },
                     TapBinding { name: "weapon1".into(), vk: 0x31, x: 0.44, y: 0.88, skill_shot: false },
                     TapBinding { name: "weapon2".into(), vk: 0x32, x: 0.56, y: 0.88, skill_shot: false },
-                    TapBinding { name: "bag".into(), vk: 0x09, x: 0.08, y: 0.86, skill_shot: false },
+                    TapBinding { name: "bag".into(), vk: 0x09, x: 0.08, y: 0.24, skill_shot: false },
                     TapBinding { name: "map".into(), vk: 0x4D, x: 0.91, y: 0.14, skill_shot: false },
                 ],
             },
