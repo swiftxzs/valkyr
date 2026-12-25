@@ -9,10 +9,10 @@ use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows_core::PCWSTR;
 
@@ -151,13 +151,12 @@ impl InstalledAndroidImage {
                 .map_err(|e| format!("Failed to size userdata-rw.img: {e}"))?;
             drop(f);
 
-            // Convert Windows path to WSL path (`/mnt/c/...`) and format ext4 if WSL is available.
+            // Convert any Windows drive path (`C:\...`, `D:\...`) to WSL path (`/mnt/c/...`).
             let win_str = dst.to_string_lossy();
-            if let Some(rest) = win_str
-                .strip_prefix("C:\\")
-                .or_else(|| win_str.strip_prefix("c:\\"))
-            {
-                let wsl_path = format!("/mnt/c/{}", rest.replace('\\', "/"));
+            let wb = win_str.as_bytes();
+            if wb.len() >= 3 && wb[1] == b':' && (wb[2] == b'\\' || wb[2] == b'/') {
+                let drive = (wb[0] as char).to_ascii_lowercase();
+                let wsl_path = format!("/mnt/{drive}/{}", win_str[3..].replace('\\', "/"));
                 let _ = Command::new("wsl.exe")
                     .creation_flags(CREATE_NO_WINDOW)
                     .args([
@@ -243,10 +242,15 @@ pub fn parse_gpu_runtime_manifest(xml: &str) -> Option<GpuRuntimePackage> {
             continue;
         }
         let is_stable = block.contains("channelRef ref=\"channel-0\"");
-        let maj = extract_tag(block, "major").unwrap_or_default();
-        let min = extract_tag(block, "minor").unwrap_or_default();
-        let mic = extract_tag(block, "micro").unwrap_or_default();
-        let version = format!("{maj}.{min}.{mic}");
+        let maj_s = extract_tag(block, "major").unwrap_or_default();
+        let min_s = extract_tag(block, "minor").unwrap_or_default();
+        let mic_s = extract_tag(block, "micro").unwrap_or_default();
+        let ver_tuple = (
+            maj_s.parse::<u32>().unwrap_or(0),
+            min_s.parse::<u32>().unwrap_or(0),
+            mic_s.parse::<u32>().unwrap_or(0),
+        );
+        let version = format!("{maj_s}.{min_s}.{mic_s}");
 
         // Scan <archive> entries inside this remotePackage for Windows x64.
         let mut a_cur = block;
@@ -277,10 +281,18 @@ pub fn parse_gpu_runtime_manifest(xml: &str) -> Option<GpuRuntimePackage> {
                 size_bytes,
                 zip_filename: url,
             };
-            if is_stable && best_stable.as_ref().is_none_or(|b| pkg.size_bytes > b.size_bytes) {
+            let parse_ver = |v: &str| -> (u32, u32, u32) {
+                let mut it = v.split('.');
+                (
+                    it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+                    it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+                    it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+                )
+            };
+            if is_stable && best_stable.as_ref().is_none_or(|b| ver_tuple > parse_ver(&b.version)) {
                 best_stable = Some(pkg.clone());
             }
-            if best_any.as_ref().is_none_or(|b| pkg.size_bytes > b.size_bytes) {
+            if best_any.as_ref().is_none_or(|b| ver_tuple > parse_ver(&b.version)) {
                 best_any = Some(pkg);
             }
         }
@@ -321,21 +333,9 @@ pub fn install_gpu_runtime_with_progress<F: FnMut(u64, u64, &str)>(
         "Extracting Google Android Emulator...",
     );
     println!("Extracting Google Android Emulator...");
-    let status = Command::new("powershell.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-NoProfile",
-            "-Command",
-            "Expand-Archive -LiteralPath $env:VALKYR_ZIP -DestinationPath $env:VALKYR_DST -Force",
-        ])
-        .env("VALKYR_ZIP", &zip_path)
-        .env("VALKYR_DST", &dest_dir)
-        .status()
-        .map_err(|e| format!("Failed to extract GPU runtime archive: {e}"))?;
-    if !status.success() {
-        return Err(format!("Expand-Archive exited with {status}"));
-    }
+    let extract_res = fast_extract_zip(&zip_path, &dest_dir);
     let _ = fs::remove_file(&zip_path);
+    extract_res?;
     on_progress(pkg.size_bytes, pkg.size_bytes.max(1), "Done");
 
     find_installed_gpu_runtime().ok_or_else(|| {
@@ -385,9 +385,9 @@ pub fn parse_manifest(xml: &str, flavor: ImageFlavor) -> Vec<AndroidImageEntry> 
         let block = &rest[..end];
         cursor = &rest[end + "</remotePackage>".len()..];
 
-        // Skip extension-level add-ons (e.g. path="system-images;android-33-ext4;...") in favor of base images.
+        // Skip extension-level add-ons (e.g. path="system-images;android-33-ext4;...") and obsolete images.
         let header = block.split('>').next().unwrap_or("");
-        if header.contains("-ext") {
+        if header.contains("-ext") || header.contains("obsolete=\"true\"") {
             continue;
         }
         let abi = extract_tag(block, "abi").unwrap_or_default();
@@ -483,13 +483,59 @@ fn select_windows_archive(block: &str) -> Option<(String, u64, String)> {
 
 fn extract_tag(block: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
-    let idx = block.find(&open)?;
-    let after_open = &block[idx + open.len()..];
-    let gt = after_open.find('>')?;
-    let body = &after_open[gt + 1..];
-    let close = format!("</{tag}>");
-    let end = body.find(&close)?;
-    Some(body[..end].trim().to_string())
+    let mut search = block;
+    while let Some(idx) = search.find(&open) {
+        let after_open = &search[idx + open.len()..];
+        let next_ch = after_open.chars().next()?;
+        if next_ch == '>' || next_ch.is_ascii_whitespace() {
+            let gt = after_open.find('>')?;
+            let body = &after_open[gt + 1..];
+            let close = format!("</{tag}>");
+            let end = body.find(&close)?;
+            return Some(body[..end].trim().to_string());
+        }
+        search = after_open;
+    }
+    None
+}
+
+/// Fast `.NET System.IO.Compression.ZipFile` extraction (5–10× faster than PowerShell `Expand-Archive`).
+fn fast_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    let ps = r#"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::OpenRead($env:VALKYR_ZIP)
+try {
+    $dstRoot = [System.IO.Path]::GetFullPath($env:VALKYR_DST)
+    foreach ($entry in $zip.Entries) {
+        $target = [System.IO.Path]::GetFullPath((Join-Path $dstRoot $entry.FullName))
+        if (-not $target.StartsWith($dstRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        if ([string]::IsNullOrEmpty($entry.Name)) {
+            [System.IO.Directory]::CreateDirectory($target) | Out-Null
+        } else {
+            [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
+        }
+    }
+} finally {
+    $zip.Dispose()
+}
+"#;
+    let out = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-Command", ps])
+        .env("VALKYR_ZIP", zip_path)
+        .env("VALKYR_DST", dest_dir)
+        .output()
+        .map_err(|e| format!("Failed to extract archive: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Archive extraction failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 /// Download and unpack an official `x86_64` image for `api_level` (34–36) and `flavor`,
@@ -530,22 +576,10 @@ pub fn download_and_extract_with_progress<F: FnMut(u64, u64, &str)>(
     })?;
 
     on_progress(entry.size_bytes, entry.size_bytes.max(1), "Extracting system image...");
-    println!("Extracting system image (this may take ~20–40s for Play Store images)...");
-    let status = Command::new("powershell.exe")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-NoProfile",
-            "-Command",
-            "Expand-Archive -LiteralPath $env:VALKYR_ZIP -DestinationPath $env:VALKYR_DST -Force",
-        ])
-        .env("VALKYR_ZIP", &zip_path)
-        .env("VALKYR_DST", &dest_dir)
-        .status()
-        .map_err(|e| format!("Failed to extract archive: {e}"))?;
-    if !status.success() {
-        return Err(format!("Expand-Archive exited with {status}"));
-    }
+    println!("Extracting system image...");
+    let extract_res = fast_extract_zip(&zip_path, &dest_dir);
     let _ = fs::remove_file(&zip_path);
+    extract_res?;
     on_progress(entry.size_bytes, entry.size_bytes.max(1), "Done");
 
     find_installed_image_flavor(api_level, flavor).ok_or_else(|| {
@@ -642,6 +676,9 @@ fn open_https_request(host: &str, path: &str) -> Result<(WinHttpHandle, WinHttpH
         return Err("WinHttpOpen failed".into());
     }
     let session = WinHttpHandle(session);
+    unsafe {
+        let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 120_000);
+    }
 
     let host_w = to_wide(host);
     let conn = unsafe { WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0) };
@@ -744,46 +781,85 @@ fn winhttp_download_file_cb<F: FnMut(u64, u64)>(
     mut on_bytes: F,
 ) -> Result<(), String> {
     let (_s, _c, req) = open_https_request(host, path)?;
+    let mut content_len = 0u32;
+    let mut cl_size = std::mem::size_of::<u32>() as u32;
+    let http_content_len = unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut content_len as *mut u32).cast()),
+            &mut cl_size,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+            .then_some(content_len as u64)
+            .filter(|&n| n > 0)
+    };
+    let effective_expected = http_content_len.unwrap_or(expected_bytes);
+
     let tmp = dest.with_extension("part");
     let mut file = File::create(&tmp).map_err(|e| format!("Create {} failed: {e}", tmp.display()))?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
     let mut last_pct = 999u64;
 
-    loop {
-        let mut avail = 0u32;
-        unsafe {
-            WinHttpQueryDataAvailable(req.0, &mut avail)
-                .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
-        }
-        if avail == 0 {
-            break;
-        }
-        let want = (avail as usize).min(buf.len()) as u32;
-        let mut read = 0u32;
-        unsafe {
-            WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read)
-                .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
-        }
-        if read == 0 {
-            break;
-        }
-        file.write_all(&buf[..read as usize])
-            .map_err(|e| format!("Disk write failed: {e}"))?;
-        total += read as u64;
-        on_bytes(total, expected_bytes);
-        if let Some(raw_pct) = (total * 100).checked_div(expected_bytes) {
-            let pct = raw_pct.min(100);
-            if pct >= last_pct + 5 || last_pct == 999 || pct == 100 {
-                print!("\r  Progress: {pct}% ({:.1} / {:.1} MiB)", total as f64 / 1_048_576.0, expected_bytes as f64 / 1_048_576.0);
-                let _ = std::io::stdout().flush();
-                last_pct = pct;
+    let download_result: Result<(), String> = (|| {
+        loop {
+            let mut avail = 0u32;
+            unsafe {
+                WinHttpQueryDataAvailable(req.0, &mut avail)
+                    .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
+            }
+            if avail == 0 {
+                break;
+            }
+            let want = (avail as usize).min(buf.len()) as u32;
+            let mut read = 0u32;
+            unsafe {
+                WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read)
+                    .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
+            }
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buf[..read as usize])
+                .map_err(|e| format!("Disk write failed: {e}"))?;
+            total += read as u64;
+            on_bytes(total, effective_expected);
+            if let Some(raw_pct) = (total * 100).checked_div(effective_expected) {
+                let pct = raw_pct.min(100);
+                if pct >= last_pct + 5 || last_pct == 999 || pct == 100 {
+                    print!(
+                        "\r  Progress: {pct}% ({:.1} / {:.1} MiB)",
+                        total as f64 / 1_048_576.0,
+                        effective_expected as f64 / 1_048_576.0
+                    );
+                    let _ = std::io::stdout().flush();
+                    last_pct = pct;
+                }
             }
         }
-    }
-    println!();
-    file.flush().map_err(|e| format!("Flush failed: {e}"))?;
+        println!();
+        file.flush().map_err(|e| format!("Flush failed: {e}"))?;
+        if let Some(cl) = http_content_len
+            && total != cl
+        {
+            return Err(format!(
+                "Truncated download: received {total} bytes, expected {cl} bytes"
+            ));
+        }
+        Ok(())
+    })();
+
     drop(file);
-    fs::rename(&tmp, dest).map_err(|e| format!("Rename to {} failed: {e}", dest.display()))?;
+    if let Err(e) = download_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Rename to {} failed: {e}", dest.display()));
+    }
     Ok(())
 }

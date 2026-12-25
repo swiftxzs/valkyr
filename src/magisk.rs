@@ -48,6 +48,7 @@ fn magisk_bin_dir() -> PathBuf {
 pub fn root_status(image_dir: &Path) -> RootStatus {
     if image_dir.join("ramdisk.img.magisk").is_file()
         || image_dir.join(".restore_stock_ramdisk").is_file()
+        || image_dir.join(".pending_root_restart").is_file()
     {
         return RootStatus::PendingRestart;
     }
@@ -59,15 +60,16 @@ pub fn root_status(image_dir: &Path) -> RootStatus {
 }
 
 /// Called right before `emulator.exe` launches to finalize any staged ramdisk swap
-/// (when patching/unrooting happened while `emulator.exe` held a lock on `ramdisk.img`)
-/// and determine whether a one-shot Cold Boot is required.
-pub fn prepare_before_launch(image_dir: &Path) -> bool {
+/// and determine whether a one-shot Cold Boot is required for this AVD directory.
+pub fn prepare_before_launch(image_dir: &Path, avd_dir: &Path) -> bool {
     let mut force_cold = false;
     let ramdisk = image_dir.join("ramdisk.img");
     let orig = image_dir.join("ramdisk.img.orig");
     let staged = image_dir.join("ramdisk.img.magisk");
     let restore_flag = image_dir.join(".restore_stock_ramdisk");
-    let cold_flag = image_dir.join(".force_cold_boot");
+    let pending_restart = image_dir.join(".pending_root_restart");
+    let img_cold_flag = image_dir.join(".force_cold_boot");
+    let avd_cold_flag = avd_dir.join(".force_cold_boot");
 
     if restore_flag.is_file() {
         if orig.is_file() && fs::copy(&orig, &ramdisk).is_ok() {
@@ -81,21 +83,48 @@ pub fn prepare_before_launch(image_dir: &Path) -> bool {
         force_cold = true;
     }
 
-    if cold_flag.is_file() {
-        let _ = fs::remove_file(&cold_flag);
+    if pending_restart.is_file() {
+        let _ = fs::remove_file(&pending_restart);
+        force_cold = true;
+    }
+    if avd_cold_flag.is_file() {
+        let _ = fs::remove_file(&avd_cold_flag);
+        force_cold = true;
+    }
+    if img_cold_flag.is_file() {
+        let _ = fs::remove_file(&img_cold_flag);
         force_cold = true;
     }
     force_cold
 }
 
-/// Returns true (and clears the marker) if `Magisk.apk` should be auto-installed after boot.
-pub fn take_pending_apk_install(image_dir: &Path) -> bool {
+/// Returns `Some((magisk_apk, marker_path))` when Magisk Manager APK still needs to be installed
+/// after boot (the marker is deleted by `adb::run_after_boot` ONLY after `adb install -r` succeeds).
+pub fn pending_apk_install(image_dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let marker = image_dir.join(".install_magisk_apk");
     if marker.is_file() {
-        let _ = fs::remove_file(&marker);
-        true
+        Some((magisk_apk_path(), marker))
     } else {
-        false
+        None
+    }
+}
+
+/// Mark every existing AVD folder for `api_level` (including multi-instance slots) for a one-shot Cold Boot.
+fn mark_all_avds_cold_boot(image_dir: &Path, api_level: u32) {
+    let _ = fs::write(image_dir.join(".force_cold_boot"), b"1");
+    let avd_home = valkyr_data_dir().join("avd");
+    let prefix = format!("valkyr_api{api_level}_playstore");
+    if let Ok(entries) = fs::read_dir(&avd_home) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir()
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && name.starts_with(&prefix)
+                && name.ends_with(".avd")
+            {
+                let _ = fs::write(p.join(".force_cold_boot"), b"1");
+            }
+        }
     }
 }
 
@@ -362,14 +391,10 @@ pub fn root_image_with_magisk<F: FnMut(&str, u64, u64)>(
     on_progress("Extracting Magisk x86_64 binaries...", 1, 1);
     let bins_dir = extract_magisk_x86_64_bins(&apk)?;
 
-    // Preserve pristine stock ramdisk once so Unroot is always lossless & re-rooting is idempotent.
-    if !orig.is_file() {
-        fs::copy(ramdisk, &orig)
-            .map_err(|e| format!("Failed to back up stock ramdisk.img: {e}"))?;
-    }
-    let _ = fs::remove_file(img_dir.join(".restore_stock_ramdisk"));
-
-    let fmt = detect_ramdisk_format(&orig)?;
+    // Use existing stock backup if re-rooting, otherwise read directly from `ramdisk.img`
+    // and ONLY write `ramdisk.img.orig` AFTER patching succeeds (prevents false Rooted badge on failure!).
+    let stock_src = if orig.is_file() { orig.as_path() } else { ramdisk.as_path() };
+    let fmt = detect_ramdisk_format(stock_src)?;
     let script = build_patch_script(fmt, api_level);
     let staged = img_dir.join("ramdisk.img.magisk");
 
@@ -377,7 +402,7 @@ pub fn root_image_with_magisk<F: FnMut(&str, u64, u64)>(
     if let Some(serial) = running_serial {
         if let Some(adb_exe) = adb::find_adb() {
             on_progress("Patching ramdisk.img inside Android via Magisk...", 1, 1);
-            patch_via_adb(&adb_exe, serial, &bins_dir, &orig, &script, &staged)?;
+            patch_via_adb(&adb_exe, serial, &bins_dir, stock_src, &script, &staged)?;
             on_progress("Installing Magisk Manager APK...", 1, 1);
             if adb::install_apk(&apk, Some(serial)).is_ok() {
                 installed_apk_now = true;
@@ -387,16 +412,24 @@ pub fn root_image_with_magisk<F: FnMut(&str, u64, u64)>(
         }
     } else {
         on_progress("Patching ramdisk.img offline via Magisk...", 1, 1);
-        patch_via_wsl(&bins_dir, &orig, &script, &staged).map_err(|_| {
-            "Launch Android first, then click Root (Magisk) once booted (offline patching requires WSL)."
-                .to_string()
+        patch_via_wsl(&bins_dir, stock_src, &script, &staged).map_err(|e| {
+            format!(
+                "Offline patch failed ({e}). Launch Android first and click Root (Magisk) once booted."
+            )
         })?;
     }
+
+    // Patch succeeded & verified! Now preserve stock `ramdisk.img.orig` once before replacing `ramdisk.img`.
+    if !orig.is_file() {
+        fs::copy(ramdisk, &orig)
+            .map_err(|e| format!("Failed to back up stock ramdisk.img: {e}"))?;
+    }
+    let _ = fs::remove_file(img_dir.join(".restore_stock_ramdisk"));
 
     if !installed_apk_now {
         let _ = fs::write(img_dir.join(".install_magisk_apk"), b"1");
     }
-    let _ = fs::write(img_dir.join(".force_cold_boot"), b"1");
+    mark_all_avds_cold_boot(img_dir, api_level);
 
     // Try atomic swap immediately; if emulator holds a file lock on ramdisk.img,
     // leave `ramdisk.img.magisk` staged for `prepare_before_launch` on next boot.
@@ -408,6 +441,7 @@ pub fn root_image_with_magisk<F: FnMut(&str, u64, u64)>(
     };
 
     if running_serial.is_some() {
+        let _ = fs::write(img_dir.join(".pending_root_restart"), b"1");
         Ok(format!(
             "Magisk {MAGISK_VERSION} rooted ({fmt}) & Manager installed! Stop and re-launch Android to activate root."
         ))
@@ -425,6 +459,7 @@ pub fn root_image_with_magisk<F: FnMut(&str, u64, u64)>(
 /// 1-click lossless Unroot — restores stock `ramdisk.img.orig` and clears Magisk state.
 pub fn unroot_image(
     installed: &InstalledAndroidImage,
+    api_level: u32,
     running_serial: Option<&str>,
 ) -> Result<String, String> {
     let img_dir = &installed.dir;
@@ -436,6 +471,7 @@ pub fn unroot_image(
     let _ = fs::remove_file(img_dir.join(".install_magisk_apk"));
 
     if !orig.is_file() {
+        let _ = fs::remove_file(img_dir.join(".pending_root_restart"));
         return Ok("Image is already on stock unrooted ramdisk.".into());
     }
 
@@ -448,13 +484,15 @@ pub fn unroot_image(
             .output();
     }
 
-    let _ = fs::write(img_dir.join(".force_cold_boot"), b"1");
+    mark_all_avds_cold_boot(img_dir, api_level);
     if fs::copy(&orig, &ramdisk).is_ok() {
         let _ = fs::remove_file(&orig);
         let _ = fs::remove_file(img_dir.join(".restore_stock_ramdisk"));
         if running_serial.is_some() {
+            let _ = fs::write(img_dir.join(".pending_root_restart"), b"1");
             Ok("Restored stock ramdisk.img — restart Android to finish unrooting.".into())
         } else {
+            let _ = fs::remove_file(img_dir.join(".pending_root_restart"));
             Ok("Unrooted cleanly — stock ramdisk.img restored.".into())
         }
     } else {

@@ -611,7 +611,6 @@ impl ValkyrLauncher {
             .instances
             .iter()
             .find(|i| i.api_level == self.selected_api)
-            .or_else(|| self.instances.first())
             .map(|i| format!("emulator-{}", i.console_port));
         let api = self.selected_api;
         let dl_arc = self.download.clone();
@@ -680,16 +679,16 @@ impl ValkyrLauncher {
             .instances
             .iter()
             .find(|i| i.api_level == self.selected_api)
-            .or_else(|| self.instances.first())
             .map(|i| format!("emulator-{}", i.console_port));
         let logs = self.logs.clone();
         let busy = self.root_busy.clone();
+        let api = self.selected_api;
         self.log(format!(
             "Restoring stock unrooted ramdisk for Android {}...",
-            api_to_android_ver(self.selected_api)
+            api_to_android_ver(api)
         ));
         std::thread::spawn(move || {
-            match magisk::unroot_image(&installed, running_serial.as_deref()) {
+            match magisk::unroot_image(&installed, api, running_serial.as_deref()) {
                 Ok(msg) => {
                     if let Ok(mut g) = logs.lock() {
                         g.push(msg);
@@ -842,11 +841,7 @@ impl ValkyrLauncher {
                 // If rooted with Magisk, also apply true system-wide `resetprop` phone spoofing.
                 let fps_target = self.fps;
                 let dp = self.device_profile;
-                let pending_magisk_apk = if magisk::take_pending_apk_install(&installed.dir) {
-                    Some(magisk::magisk_apk_path())
-                } else {
-                    None
-                };
+                let pending_magisk_apk = magisk::pending_apk_install(&installed.dir);
                 adb::run_after_boot(
                     actual_port,
                     km_stop.clone(),
@@ -919,7 +914,8 @@ impl ValkyrLauncher {
             let slot = inst.slot;
             let api = inst.api_level;
             self.log(format!("Stopping Instance #{slot} (emulator-{port})..."));
-            // Shutdown emulator & input bridge off the UI thread so the Launcher stays 120 FPS responsive!
+            // Graceful shutdown off the UI thread: send `adb emu kill` and wait up to 6s so
+            // Quick-Boot snapshots flush cleanly without corruption; fallback to process-tree kill.
             std::thread::spawn(move || {
                 if let Some(adb_exe) = adb::find_adb() {
                     let serial = format!("emulator-{port}");
@@ -928,8 +924,24 @@ impl ValkyrLauncher {
                         .args(["-s", &serial, "emu", "kill"])
                         .output();
                 }
-                let _ = inst.child.kill();
-                let _ = inst.child.wait();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+                let mut exited = false;
+                while std::time::Instant::now() < deadline {
+                    if matches!(inst.child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+                if !exited {
+                    let pid = inst.child.id();
+                    let _ = Command::new("taskkill.exe")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .output();
+                    let _ = inst.child.kill();
+                    let _ = inst.child.wait();
+                }
                 if let Some(h) = inst.km_handle.take() {
                     let _ = h.join();
                 }
@@ -955,7 +967,9 @@ impl ValkyrLauncher {
                 let mut inst = self.instances.remove(pos);
                 inst.km_stop.store(true, Ordering::Release);
                 if let Some(h) = inst.km_handle.take() {
-                    let _ = h.join();
+                    std::thread::spawn(move || {
+                        let _ = h.join();
+                    });
                 }
                 self.log(format!(
                     "Instance #{} (Android {} · emulator-{}) closed.",
@@ -968,12 +982,21 @@ impl ValkyrLauncher {
     }
 
     fn install_apk_path(&self, apk_path: PathBuf, port: Option<u16>) {
-        let target = port
-            .or_else(|| self.instances.first().map(|r| r.console_port))
-            .map(|p| format!("emulator-{p}"));
+        let Some(target_port) = port.or_else(|| self.instances.first().map(|r| r.console_port))
+        else {
+            self.log(format!(
+                "Launch Android first before installing {} (no Valkyr instance running).",
+                apk_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("APK")
+            ));
+            return;
+        };
+        let target = format!("emulator-{target_port}");
         let logs = self.logs.clone();
-        self.log(format!("Installing {}...", apk_path.display()));
-        std::thread::spawn(move || match adb::install_apk(&apk_path, target.as_deref()) {
+        self.log(format!("Installing {} into {target}...", apk_path.display()));
+        std::thread::spawn(move || match adb::install_apk(&apk_path, Some(&target)) {
             Ok(out) => {
                 if let Ok(mut g) = logs.lock() {
                     g.push(format!("APK installed: {out}"));
@@ -1488,8 +1511,33 @@ fn sidebar_nav_item(
 impl eframe::App for ValkyrLauncher {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_settings();
-        for inst in &mut self.instances {
+        let adb_exe = adb::find_adb();
+        for mut inst in self.instances.drain(..) {
             inst.km_stop.store(true, Ordering::Release);
+            if let Some(ref adb) = adb_exe {
+                let serial = format!("emulator-{}", inst.console_port);
+                let _ = Command::new(adb)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["-s", &serial, "emu", "kill"])
+                    .output();
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut exited = false;
+            while std::time::Instant::now() < deadline {
+                if matches!(inst.child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            if !exited {
+                let pid = inst.child.id();
+                let _ = Command::new("taskkill.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .output();
+                let _ = inst.child.kill();
+            }
             if let Some(h) = inst.km_handle.take() {
                 let _ = h.join();
             }
@@ -1555,12 +1603,18 @@ impl eframe::App for ValkyrLauncher {
 
         let dl_active = self.download.lock().map(|d| d.active).unwrap_or(false);
         let opt_active = self.opt_busy.load(Ordering::Acquire);
-        if dl_active || opt_active || !self.instances.is_empty() {
+        let root_active = self.root_busy.load(Ordering::Acquire);
+        if dl_active || opt_active || root_active || !self.instances.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
 
-        if !dl_active && self.hw.gpu_runtime_path.is_none() {
-            self.hw.gpu_runtime_path = find_installed_gpu_runtime();
+        if !dl_active {
+            if self.hw.gpu_runtime_path.is_none() {
+                self.hw.gpu_runtime_path = find_installed_gpu_runtime();
+            }
+            if self.hw.adb_path.is_none() {
+                self.hw.adb_path = adb::find_adb();
+            }
         }
 
         // --- Left Navigation Rail ---
@@ -1666,7 +1720,7 @@ impl eframe::App for ValkyrLauncher {
 
         // --- Bottom Telemetry, Activity & Toggleable Emulator Console ---
         let console_lines = self.emu_console.lock().map(|g| g.len()).unwrap_or(0);
-        let footer_h = if self.show_console { 228.0 } else { 78.0 };
+        let footer_h = if self.show_console { 232.0 } else { 88.0 };
         egui::TopBottomPanel::bottom("valkyr_footer")
             .resizable(false)
             .exact_height(footer_h)
@@ -1877,6 +1931,7 @@ impl eframe::App for ValkyrLauncher {
                     });
                     ui.add_space(14.0);
                 } else if let Some(err) = dl_snap.5 {
+                    let mut dismiss_err = false;
                     Frame::NONE
                         .fill(SEMANTIC_RED_TINT)
                         .stroke(Stroke::new(1.0_f32, SEMANTIC_RED))
@@ -1884,12 +1939,32 @@ impl eframe::App for ValkyrLauncher {
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(format!("Action failed: {err}"))
-                                    .font(body_font(12.5))
-                                    .color(TEXT_PRIMARY),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Action failed: {err}"))
+                                        .font(body_font(12.5))
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let btn = ui.add(
+                                        egui::Button::new(
+                                            RichText::new("Dismiss")
+                                                .font(body_font(11.0))
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(1.0_f32, SEMANTIC_RED))
+                                        .corner_radius(CornerRadius::same(4)),
+                                    );
+                                    if btn.clicked() {
+                                        dismiss_err = true;
+                                    }
+                                });
+                            });
                         });
+                    if dismiss_err && let Ok(mut st) = self.download.lock() {
+                        st.error = None;
+                    }
                     ui.add_space(12.0);
                 }
 
@@ -2411,6 +2486,7 @@ impl ValkyrLauncher {
                                     {
                                         self.selected_api = api;
                                         self.selected_flavor = flavor;
+                                        self.save_settings();
                                     }
                                 } else if action_button(
                                     ui,
@@ -2472,6 +2548,8 @@ impl ValkyrLauncher {
             ) && let Ok((prof, path)) = load_or_create_profile(preset_sel)
             {
                 self.editor_preset = preset_sel.into();
+                self.selected_tap = (!prof.taps.is_empty()).then_some(0);
+                self.awaiting_rebind = false;
                 self.editor_profile = prof;
                 self.editor_path = path;
                 self.editor_dirty = false;
@@ -2484,15 +2562,26 @@ impl ValkyrLauncher {
                 match save_profile(&self.editor_profile, &self.editor_path) {
                     Ok(()) => {
                         self.editor_dirty = false;
-                        // Trigger immediate live hot-reload in every running Android instance!
-                        for inst in &self.instances {
-                            inst.km_reload.store(true, Ordering::Release);
+                        // Trigger immediate live hot-reload if this preset matches the active one!
+                        let matches_active = self.editor_preset == self.keymap_choice.slug();
+                        if matches_active {
+                            for inst in &self.instances {
+                                inst.km_reload.store(true, Ordering::Release);
+                            }
                         }
-                        self.log(format!(
-                            "Saved '{}' to {} (applied live to running instances!).",
-                            self.editor_profile.name,
-                            self.editor_path.display()
-                        ));
+                        self.log(if matches_active && !self.instances.is_empty() {
+                            format!(
+                                "Saved '{}' to {} (applied live to running instances!).",
+                                self.editor_profile.name,
+                                self.editor_path.display()
+                            )
+                        } else {
+                            format!(
+                                "Saved '{}' to {}.",
+                                self.editor_profile.name,
+                                self.editor_path.display()
+                            )
+                        });
                     }
                     Err(e) => self.log(format!("Save failed: {e}")),
                 }
@@ -2528,8 +2617,9 @@ impl ValkyrLauncher {
             }
         });
 
-        // Capture next pressed key when user clicks "Rebind Key" in the inspector bar!
+        // Capture next pressed key when user clicks "Rebind Key" (ignore while typing in a TextEdit!).
         if self.awaiting_rebind
+            && !ui.ctx().wants_keyboard_input()
             && let Some(idx) = self.selected_tap
             && let Some(tap) = self.editor_profile.taps.get_mut(idx)
         {
@@ -2542,6 +2632,15 @@ impl ValkyrLauncher {
                     {
                         return Some(vk);
                     }
+                }
+                if inp.modifiers.shift {
+                    return Some(0x10);
+                }
+                if inp.modifiers.ctrl {
+                    return Some(0x11);
+                }
+                if inp.modifiers.alt {
+                    return Some(0x12);
                 }
                 None
             });
@@ -2951,7 +3050,7 @@ impl ValkyrLauncher {
                 if ui
                     .add(egui::Slider::new(
                         &mut self.editor_profile.joystick.radius,
-                        0.05..=0.18,
+                        0.05..=0.25,
                     ))
                     .changed()
                 {
@@ -3192,8 +3291,8 @@ pub fn run_launcher() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Valkyr · Android Gaming Studio")
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([900.0, 580.0])
+            .with_inner_size([1160.0, 740.0])
+            .with_min_inner_size([980.0, 600.0])
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };

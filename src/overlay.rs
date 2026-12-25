@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, DrawTextW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FONT_CHARSET,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+    BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, DrawTextW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FONT_CHARSET,
     FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_BOLD, FW_MEDIUM, GetDC, GetMonitorInfoW,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromRect, ReleaseDC, SelectObject, SetBkMode,
     SetTextColor, TRANSPARENT,
@@ -121,7 +121,11 @@ fn run_overlay_loop(state: Arc<Mutex<HudState>>, stop: Arc<AtomicBool>) {
 
         let snap = state.lock().map(|g| g.clone()).ok();
         if let Some(st) = snap {
-            if !st.visible {
+            let minimized = st.target_rect.left <= -16000
+                || st.target_rect.top <= -16000
+                || (st.target_rect.right - st.target_rect.left) < 100
+                || (st.target_rect.bottom - st.target_rect.top) < 100;
+            if !st.visible || minimized {
                 if is_shown {
                     unsafe {
                         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -256,22 +260,26 @@ fn draw_circle_ring(
     }
 }
 
-/// Fix GDI `DrawTextW` alpha channel (GDI sets alpha=0 on pixels it paints; restore full alpha).
-fn fix_gdi_text_alpha(buf: &mut [u32], w: usize, h: usize, rc: RECT) {
+/// Fix GDI `DrawTextW` alpha channel (GDI sets alpha=0 on pixels it paints; restore full alpha
+/// and preserve dark background opacity so antialiased glyphs never punch transparent holes).
+fn fix_gdi_text_alpha(buf: &mut [u32], w: usize, h: usize, rc: RECT, min_alpha: u8) {
     let x0 = rc.left.max(0) as usize;
     let y0 = rc.top.max(0) as usize;
-    let x1 = (rc.right as usize).min(w);
-    let y1 = (rc.bottom as usize).min(h);
+    let x1 = (rc.right.max(0) as usize).min(w);
+    let y1 = (rc.bottom.max(0) as usize).min(h);
     for y in y0..y1 {
         for x in x0..x1 {
             let p = &mut buf[y * w + x];
-            if (*p & 0x00FF_FFFF) != 0 && (*p >> 24) < 220 {
+            let a = (*p >> 24) as u8;
+            if (*p & 0x00FF_FFFF) != 0 && a < 220 {
                 let r = ((*p >> 16) & 0xFF) as u8;
                 let g = ((*p >> 8) & 0xFF) as u8;
                 let b = (*p & 0xFF) as u8;
                 let lum = r.max(g).max(b);
                 if lum > 40 {
-                    *p = premul_bgra(r, g, b, lum.max(210));
+                    *p = premul_bgra(r, g, b, lum.max(220));
+                } else if min_alpha > 0 {
+                    *p = premul_bgra(11, 14, 20, min_alpha);
                 }
             }
         }
@@ -420,7 +428,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
             FONT_CHARSET(0),
             FONT_OUTPUT_PRECISION(0),
             FONT_CLIP_PRECISION(0),
-            CLEARTYPE_QUALITY,
+            ANTIALIASED_QUALITY,
             0,
             PCWSTR(face.as_ptr()),
         );
@@ -436,7 +444,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
             FONT_CHARSET(0),
             FONT_OUTPUT_PRECISION(0),
             FONT_CLIP_PRECISION(0),
-            CLEARTYPE_QUALITY,
+            ANTIALIASED_QUALITY,
             0,
             PCWSTR(face.as_ptr()),
         );
@@ -477,7 +485,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
             &mut pill_rc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
-        fix_gdi_text_alpha(pixels, w, h, pill_rc);
+        fix_gdi_text_alpha(pixels, w, h, pill_rc, 225);
 
         // --- 2. Keycap & Joystick Overlays (only in Joystick mode) ---
         if draw_keycaps {
@@ -509,7 +517,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
             SetTextColor(mem_dc, COLORREF(0x0081_B910)); // BGR emerald
             let mut jtxt: Vec<u16> = "WASD".encode_utf16().collect();
             DrawTextW(mem_dc, &mut jtxt, &mut jrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            fix_gdi_text_alpha(pixels, w, h, jrc);
+            fix_gdi_text_alpha(pixels, w, h, jrc, 0);
 
             // Mouse-Look reticle
             if st.profile.mouse_look.enabled {
@@ -573,7 +581,7 @@ fn render_layered_hud(hwnd: HWND, st: &HudState) {
                 );
                 let mut ktxt: Vec<u16> = key_lbl.encode_utf16().collect();
                 DrawTextW(mem_dc, &mut ktxt, &mut trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                fix_gdi_text_alpha(pixels, w, h, trc);
+                fix_gdi_text_alpha(pixels, w, h, trc, 175);
             }
         }
 

@@ -10,40 +10,48 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
 
+static GPU_PREF_SET: OnceLock<()> = OnceLock::new();
+
 /// Register `emulator.exe` and `qemu-system-x86_64.exe` in Windows 11's DirectX
-/// `UserGpuPreferences` with `GpuPreference=2;SwapEffectUpgradeEnable=1;` so hybrid
-/// Optimus laptops (Intel iGPU + NVIDIA RTX dGPU) ALWAYS render Android on the discrete RTX GPU!
+/// `UserGpuPreferences` with `GpuPreference=2;SwapEffectUpgradeEnable=1;` once per session
+/// off the UI thread so hybrid Optimus laptops ALWAYS render Android on the discrete RTX GPU!
 fn ensure_high_perf_gpu_preference(emulator_exe: &Path) {
-    let mut targets = vec![emulator_exe.to_path_buf()];
-    if let Some(emu_dir) = emulator_exe.parent() {
-        let qemu = emu_dir
-            .join("qemu")
-            .join("windows-x86_64")
-            .join("qemu-system-x86_64.exe");
-        if qemu.is_file() {
-            targets.push(qemu);
-        }
-    }
-    for exe in targets {
-        let _ = Command::new("reg.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "add",
-                r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences",
-                "/v",
-                &exe.to_string_lossy(),
-                "/t",
-                "REG_SZ",
-                "/d",
-                "GpuPreference=2;SwapEffectUpgradeEnable=1;",
-                "/f",
-            ])
-            .output();
-    }
+    let exe_owned = emulator_exe.to_path_buf();
+    GPU_PREF_SET.get_or_init(|| {
+        std::thread::spawn(move || {
+            let mut targets = vec![exe_owned.clone()];
+            if let Some(emu_dir) = exe_owned.parent() {
+                let qemu = emu_dir
+                    .join("qemu")
+                    .join("windows-x86_64")
+                    .join("qemu-system-x86_64.exe");
+                if qemu.is_file() {
+                    targets.push(qemu);
+                }
+            }
+            for exe in targets {
+                let _ = Command::new("reg.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "add",
+                        r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences",
+                        "/v",
+                        &exe.to_string_lossy(),
+                        "/t",
+                        "REG_SZ",
+                        "/d",
+                        "GpuPreference=2;SwapEffectUpgradeEnable=1;",
+                        "/f",
+                    ])
+                    .output();
+            }
+        });
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,8 +382,8 @@ pub fn build_gfxstream_avd_command(
     };
 
     // Finalize any staged Magisk ramdisk swap / unroot restore and check if a one-shot
-    // Cold Boot is needed so Quick-Boot snapshots don't skip the updated ramdisk.img.
-    let magisk_force_cold = crate::magisk::prepare_before_launch(&installed.dir);
+    // Cold Boot is needed for this AVD so Quick-Boot snapshots don't skip the updated ramdisk.img.
+    let magisk_force_cold = crate::magisk::prepare_before_launch(&installed.dir, &avd_dir);
 
     let mut cmd = Command::new(emulator_exe);
     // Above-normal process priority keeps guest vCPUs scheduled on high-clock P-cores,

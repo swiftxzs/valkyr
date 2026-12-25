@@ -123,6 +123,13 @@ fn run_probe() -> Result<(), String> {
 }
 
 fn main() {
+    // Enable Per-Monitor DPI Awareness v2 for both GUI and CLI modes so overlay & cursor coordinates
+    // match Qt6 `emulator.exe` identically on 125%/150%/200% Windows scaling!
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     // Release builds use `windows_subsystem = "windows"` so double-clicking `valkyr.exe`
     // opens the Studio GUI with zero black console window. When invoked from a terminal
     // with CLI flags, re-attach to the parent console so stdout/stderr print normally.
@@ -379,9 +386,11 @@ fn real_main() -> Result<(), String> {
         let installed = images::find_installed_image(api).ok_or_else(|| {
             format!("Android API {api} is not downloaded yet. Run: valkyr --download-android {api}")
         })?;
-        let msg = magisk::root_image_with_magisk(&installed, api, None, |phase, _, _| {
-            println!("  {phase}");
-        })?;
+        let running = adb::first_running_emulator();
+        let msg =
+            magisk::root_image_with_magisk(&installed, api, running.as_deref(), |phase, _, _| {
+                println!("  {phase}");
+            })?;
         println!("{msg}");
         return Ok(());
     }
@@ -390,7 +399,8 @@ fn real_main() -> Result<(), String> {
         let installed = images::find_installed_image(api).ok_or_else(|| {
             format!("Android API {api} is not downloaded yet.")
         })?;
-        let msg = magisk::unroot_image(&installed, None)?;
+        let running = adb::first_running_emulator();
+        let msg = magisk::unroot_image(&installed, api, running.as_deref())?;
         println!("{msg}");
         return Ok(());
     }
@@ -501,6 +511,12 @@ fn real_main() -> Result<(), String> {
                 keymapper::InputMode::Manual
             });
             let effective_keymap = keymap_spec.unwrap_or_else(|| "fps".to_string());
+            // Load keymap BEFORE spawning emulator so invalid `--keymap` never leaks a child process!
+            let loaded_keymap = if !headless {
+                Some(keymapper::load_or_create_profile(&effective_keymap)?)
+            } else {
+                None
+            };
             let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("Failed to start 3D GPU VMM: {e}"))?;
@@ -511,8 +527,31 @@ fn real_main() -> Result<(), String> {
             let km_hud = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(hud_on));
             let km_reload = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let km_swap = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let km_handle = if !headless {
-                let (profile, cfg_path) = keymapper::load_or_create_profile(&effective_keymap)?;
+
+            // Apply post-boot tuning, `resetprop` spoofing (if rooted), and pending Magisk APK install.
+            let pending_magisk_apk = magisk::pending_apk_install(&installed.dir);
+            adb::run_after_boot(
+                console_port,
+                km_stop.clone(),
+                format!(
+                    "settings put global device_name '{}'; \
+                     cmd power set-fixed-performance-mode-enabled true; \
+                     settings put system peak_refresh_rate {fps}.0; \
+                     settings put system min_refresh_rate {fps}.0; \
+                     settings put global animator_duration_scale 0; \
+                     if command -v su >/dev/null 2>&1; then \
+                       su -c \"resetprop ro.product.model '{}' && resetprop ro.product.manufacturer '{}' && resetprop ro.product.brand '{}' && resetprop ro.product.device '{}'\"; \
+                     fi",
+                    device_profile.friendly_name(),
+                    device_profile.model(),
+                    device_profile.manufacturer(),
+                    device_profile.brand(),
+                    device_profile.device_code(),
+                ),
+                pending_magisk_apk,
+            );
+
+            let km_handle = if let Some((profile, cfg_path)) = loaded_keymap {
                 println!(
                     "  Device : {} ({})\n  Input  : {} | Keymap: {} ({})",
                     device_profile.friendly_name(),

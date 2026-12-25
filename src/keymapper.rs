@@ -25,10 +25,10 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW, SetCursorPos,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SetCursorPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// Live-switchable input mode for a running Android instance.
@@ -111,6 +111,12 @@ fn update_joystick_vk_mask(profile: &KeymapProfile) {
     let mut mask = [0u64; 4];
     for vk in [0x57i32, 0x41, 0x53, 0x44] {
         set_vk_bit(&mut mask, vk);
+    }
+    if profile.name.eq_ignore_ascii_case("runner") {
+        // Runner mode uses arrow keys for lane-switch / jump / roll flick swipes.
+        for vk in [0x25i32, 0x26, 0x27, 0x28] {
+            set_vk_bit(&mut mask, vk);
+        }
     }
     for tap in &profile.taps {
         // Don't swallow mouse buttons in the keyboard hook.
@@ -263,19 +269,23 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-            // Always pass through Windows system keys & Valkyr's own F8/F9/F10/F11/~ controls!
+            let mode = InputMode::from_u8(shared.mode.load(Ordering::Relaxed));
+            // Always pass through Windows system keys & Valkyr's own F8/F9/F10/F11 controls!
+            // Note: `~` (0xC0) is only reserved in Joystick mode so External KB can type backtick/tilde.
             let alt_held = (kb.flags.0 & 0x20) != 0;
+            let ctrl_shift_esc = vk == 0x1B && is_key_down(0x11) && is_key_down(0x10);
             let is_system_combo = vk == 0x5B
                 || vk == 0x5C
                 || vk == 0x77 // F8
                 || vk == 0x78 // F9
                 || vk == 0x79 // F10
                 || vk == 0x7A // F11 rotate
-                || vk == 0xC0 // ~ Cursor-Lock toggle
+                || (vk == 0xC0 && mode == InputMode::Joystick) // ~ Cursor-Lock toggle
+                || ctrl_shift_esc
                 || (alt_held && (vk == 0x09 || vk == 0x73));
 
             if !is_system_combo && (is_down || is_up) {
-                match InputMode::from_u8(shared.mode.load(Ordering::Relaxed)) {
+                match mode {
                     InputMode::External => {
                         if let Some(linux_code) = vk_to_linux_keycode(vk) {
                             if let Ok(mut q) = shared.ext_events.lock()
@@ -288,6 +298,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         }
                     }
                     InputMode::Joystick => {
+                        // Swallow Escape while cursor-lock is active so unlocking doesn't trigger Android Back.
+                        if vk == 0x1B && shared.cursor_lock.load(Ordering::Relaxed) {
+                            return LRESULT(1);
+                        }
                         if let Ok(mask) = shared.joystick_vks.try_lock()
                             && has_vk_bit(&mask, vk)
                         {
@@ -359,18 +373,26 @@ impl SharedHookGuard {
             if slot.refs == 0 {
                 let tid = Arc::new(AtomicU32::new(0));
                 let tid_cl = tid.clone();
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
                 let handle = std::thread::Builder::new()
                     .name("valkyr-input-hooks".into())
                     .spawn(move || unsafe {
                         let my_tid = GetCurrentThreadId();
+                        // Force Win32 message queue creation BEFORE signaling ready so
+                        // PostThreadMessageW(WM_QUIT) from Drop can never race or fail.
+                        let mut init_msg = MSG::default();
+                        let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
                         tid_cl.store(my_tid, Ordering::Release);
+
                         let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0).ok();
                         let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), None, 0).ok();
+                        let _ = ready_tx.send(());
                         if kb.is_none() && ms.is_none() {
                             return;
                         }
                         let mut msg = MSG::default();
-                        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                        // Check `.0 > 0` (NOT `.as_bool()`) because GetMessageW returns -1 on error!
+                        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
                         if let Some(h) = kb {
                             let _ = UnhookWindowsHookEx(h);
                         }
@@ -379,6 +401,9 @@ impl SharedHookGuard {
                         }
                     })
                     .ok();
+                if handle.is_some() {
+                    let _ = ready_rx.recv_timeout(Duration::from_millis(500));
+                }
                 slot.tid = tid;
                 slot.handle = handle;
             }
@@ -399,8 +424,12 @@ impl Drop for SharedHookGuard {
                 hook_shared().cursor_lock.store(false, Ordering::Release);
                 let tid = slot.tid.load(Ordering::Acquire);
                 if tid != 0 {
-                    unsafe {
-                        let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                    for _ in 0..5 {
+                        if unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                 }
                 if let Some(h) = slot.handle.take() {
@@ -588,10 +617,14 @@ impl KeymapProfile {
             self.mouse_look.cy,
             self.mouse_look.sensitivity
         );
+        if self.taps.is_empty() {
+            s.push_str("taps=none\n");
+        }
         for t in &self.taps {
             if let Some(kname) = vk_to_name(t.vk) {
                 let prefix = if t.skill_shot { "skill" } else { "tap" };
-                s.push_str(&format!("{prefix}.{}={},{:.3},{:.3}\n", t.name, kname, t.x, t.y));
+                let safe_name = t.name.replace(['=', '\r', '\n'], "_");
+                s.push_str(&format!("{prefix}.{safe_name}={kname},{:.3},{:.3}\n", t.x, t.y));
             }
         }
         s
@@ -600,6 +633,7 @@ impl KeymapProfile {
     pub fn parse(name: &str, text: &str) -> Self {
         let mut profile = Self::preset(name);
         let mut parsed_taps = Vec::new();
+        let mut explicit_empty_taps = false;
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -610,7 +644,9 @@ impl KeymapProfile {
             };
             let k = k.trim();
             let v = v.trim();
-            if k == "joystick" {
+            if k == "taps" && v.eq_ignore_ascii_case("none") {
+                explicit_empty_taps = true;
+            } else if k == "joystick" {
                 let parts: Vec<f32> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
                 if parts.len() == 3 {
                     profile.joystick = JoystickBinding {
@@ -655,7 +691,7 @@ impl KeymapProfile {
                 }
             }
         }
-        if !parsed_taps.is_empty() {
+        if !parsed_taps.is_empty() || explicit_empty_taps {
             profile.taps = parsed_taps;
         }
         profile
@@ -857,27 +893,46 @@ impl ConsoleTouchClient {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
 
+        let mut needs_auth = false;
         let mut reader = BufReader::new(stream.try_clone().ok()?);
         let mut line = String::new();
         for _ in 0..16 {
             line.clear();
-            if reader.read_line(&mut line).ok()? == 0 || line.trim() == "OK" {
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            if line.contains("Authentication required") {
+                needs_auth = true;
+            }
+            if line.trim() == "OK" {
                 break;
             }
         }
 
-        if let Ok(profile) = std::env::var("USERPROFILE") {
+        if needs_auth {
+            let profile = std::env::var("USERPROFILE").ok()?;
             let tok_path = PathBuf::from(profile).join(".emulator_console_auth_token");
-            if let Ok(tok) = fs::read_to_string(tok_path) {
-                let mut w = stream.try_clone().ok()?;
-                let _ = writeln!(w, "auth {}", tok.trim());
-                let _ = w.flush();
-                for _ in 0..8 {
-                    line.clear();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim() == "OK" {
-                        break;
-                    }
+            let tok = fs::read_to_string(tok_path).ok()?;
+            let mut w = stream.try_clone().ok()?;
+            writeln!(w, "auth {}", tok.trim()).ok()?;
+            w.flush().ok()?;
+            let mut authed = false;
+            for _ in 0..8 {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
                 }
+                let trimmed = line.trim();
+                if trimmed == "OK" {
+                    authed = true;
+                    break;
+                }
+                if trimmed.starts_with("KO:") {
+                    return None;
+                }
+            }
+            if !authed {
+                return None;
             }
         }
 
@@ -1082,8 +1137,9 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
     sync_android_hard_kb_setting(console_port, stop.clone(), init_mode == InputMode::External);
 
     let _hook_guard = SharedHookGuard::acquire();
+    let hud_stop = Arc::new(AtomicBool::new(false));
     let hud_state = Arc::new(Mutex::new(HudState::hidden(profile.clone())));
-    let hud_thread = spawn_hud_overlay(hud_state.clone(), stop.clone());
+    let hud_thread = spawn_hud_overlay(hud_state.clone(), hud_stop.clone());
 
     println!(
         "[input-bridge] Active '{}' on console {} | mode={} | F8 mode | ~ aim-lock | F9 reload | F10 HUD",
@@ -1396,18 +1452,13 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                         held_hw_keys.remove(&code);
                     }
                     if !client.send_hw_key(code, down) {
-                        release_all(
-                            &mut client,
-                            &mut joy_active,
-                            &mut look_active,
-                            &mut lmb_fire_slot,
-                            &mut rmb_aim_slot,
-                            &mut tap_slots,
-                            &mut held_hw_keys,
-                        );
-                        stop.store(true, Ordering::Release);
-                        let _ = hud_thread.join();
-                        return;
+                        // Attempt automatic console reconnect before bailing out!
+                        if let Some(reconn) = ConsoleTouchClient::connect(console_port) {
+                            client = reconn;
+                            let _ = client.send_hw_key(code, down);
+                        } else {
+                            break;
+                        }
                     }
                 }
                 continue;
@@ -1549,17 +1600,12 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
                 if let Some(slot) = tap_slots.acquire(idx)
                     && !client.finger_down(slot, tap.x, tap.y, focus.landscape)
                 {
-                    release_all(
-                        &mut client,
-                        &mut joy_active,
-                        &mut look_active,
-                        &mut lmb_fire_slot,
-                        &mut rmb_aim_slot,
-                        &mut tap_slots,
-                        &mut held_hw_keys,
-                    );
-                    let _ = hud_thread.join();
-                    return;
+                    if let Some(reconn) = ConsoleTouchClient::connect(console_port) {
+                        client = reconn;
+                    } else {
+                        stop.store(true, Ordering::Release);
+                    }
+                    break;
                 }
             } else if down && active && tap.skill_shot {
                 // MOBA Smart Skill-Shot: drag skill pad outward in live cursor direction!
@@ -1592,5 +1638,6 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
         &mut tap_slots,
         &mut held_hw_keys,
     );
+    hud_stop.store(true, Ordering::Release);
     let _ = hud_thread.join();
 }

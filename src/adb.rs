@@ -50,7 +50,7 @@ pub struct GamingOptimizeReport {
     pub ram_avail_after_mb: Option<u64>,
 }
 
-/// Locate `adb.exe` on `PATH` or common Windows Android tool directories.
+/// Locate `adb.exe` on `PATH`, `ANDROID_HOME`/`ANDROID_SDK_ROOT`, or common Windows directories.
 pub fn find_adb() -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -61,21 +61,42 @@ pub fn find_adb() -> Option<PathBuf> {
         }
     }
     let mut candidates = Vec::new();
+    for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Ok(sdk) = std::env::var(env_key) {
+            candidates.push(PathBuf::from(sdk).join("platform-tools").join("adb.exe"));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let lp = PathBuf::from(local);
+        candidates.push(lp.join("Valkyr").join("sdk").join("platform-tools").join("adb.exe"));
+        candidates.push(lp.join("Android").join("Sdk").join("platform-tools").join("adb.exe"));
+    }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let p = PathBuf::from(&profile);
         candidates.push(p.join("platform-tools").join("adb.exe"));
         candidates.push(p.join("Android").join("Sdk").join("platform-tools").join("adb.exe"));
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(
-            PathBuf::from(local)
-                .join("Android")
-                .join("Sdk")
-                .join("platform-tools")
-                .join("adb.exe"),
-        );
-    }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Detect the first online `emulator-*` serial via `adb devices` (used by CLI helpers).
+pub fn first_running_emulator() -> Option<String> {
+    let adb = find_adb()?;
+    let out = Command::new(&adb)
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("devices")
+        .output()
+        .ok()?;
+    for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+        let mut parts = line.split_whitespace();
+        if let (Some(serial), Some(state)) = (parts.next(), parts.next())
+            && serial.starts_with("emulator-")
+            && state == "device"
+        {
+            return Some(serial.to_string());
+        }
+    }
+    None
 }
 
 pub fn install_apk(apk_path: &Path, target: Option<&str>) -> Result<String, String> {
@@ -158,6 +179,8 @@ fn run_gaming_profile(target: Option<&str>, debloat: bool) -> Result<GamingOptim
              settings put global window_animation_scale 1.0 >/dev/null 2>&1; \
              settings put global transition_animation_scale 1.0 >/dev/null 2>&1; \
              settings put global animator_duration_scale 1.0 >/dev/null 2>&1; \
+             settings put global stay_on_while_plugged_in 0 >/dev/null 2>&1; \
+             cmd power set-fixed-performance-mode-enabled false >/dev/null 2>&1; \
              bmgr enable true >/dev/null 2>&1; \
              MEM_AFTER=$(awk '/MemAvailable/ {{print $2}}' /proc/meminfo); \
              echo \"VALKYR_OPT:$COUNT:$MEM_BEFORE:$MEM_AFTER\""
@@ -205,13 +228,14 @@ fn run_gaming_profile(target: Option<&str>, debloat: bool) -> Result<GamingOptim
     ))
 }
 
-/// Wait up to `max_wait_secs` for an emulator ADB target to finish booting (`sys.boot_completed = 1`),
-/// respecting `stop` cancellation, then apply a shell command and optionally install a queued APK.
+/// Wait up to 90s for an emulator ADB target to finish booting (`sys.boot_completed = 1`),
+/// respecting `stop` cancellation, then apply a shell command and optionally install a queued APK
+/// (removing `apk_marker` ONLY after `adb install -r` succeeds).
 pub fn run_after_boot(
     console_port: u16,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     shell_cmd: String,
-    apk_to_install: Option<PathBuf>,
+    apk_and_marker: Option<(PathBuf, PathBuf)>,
 ) {
     let Some(adb_exe) = find_adb() else {
         return;
@@ -233,14 +257,16 @@ pub fn run_after_boot(
                     .creation_flags(CREATE_NO_WINDOW)
                     .args(["-s", &serial, "shell", &shell_cmd])
                     .output();
-                if let Some(apk) = apk_to_install
+                if let Some((apk, marker)) = apk_and_marker
                     && apk.is_file()
-                {
-                    let _ = Command::new(&adb_exe)
+                    && let Ok(res) = Command::new(&adb_exe)
                         .creation_flags(CREATE_NO_WINDOW)
                         .args(["-s", &serial, "install", "-r"])
                         .arg(&apk)
-                        .output();
+                        .output()
+                    && res.status.success()
+                {
+                    let _ = std::fs::remove_file(&marker);
                 }
                 return;
             }
@@ -249,26 +275,47 @@ pub fn run_after_boot(
     });
 }
 
-/// Live-rotate a running Google Android Emulator instance between Portrait (`landscape = false`)
-/// and Landscape (`landscape = true`) without restarting Android.
+/// Live-rotate a running Google Android Emulator instance deterministically to Portrait (`false`)
+/// or Landscape (`true`), only issuing `emu rotate` when current orientation actually differs.
 pub fn set_live_orientation(console_port: u16, landscape: bool) -> Result<(), String> {
     let adb_exe = find_adb().ok_or_else(|| "adb.exe not found".to_string())?;
     let serial = format!("emulator-{console_port}");
-    let rot = if landscape { "1" } else { "0" };
-    let _ = Command::new(&adb_exe)
+    let target_rot = if landscape { "1" } else { "0" };
+
+    // Query current user_rotation / display rotation so we don't blindly double-toggle `emu rotate`!
+    let cur_rot = Command::new(&adb_exe)
         .creation_flags(CREATE_NO_WINDOW)
-        .args(["-s", &serial, "emu", "rotate"])
-        .output();
-    let _ = Command::new(&adb_exe)
+        .args(["-s", &serial, "shell", "settings get system user_rotation"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let cur_is_landscape = cur_rot == "1" || cur_rot == "3";
+
+    if cur_is_landscape != landscape {
+        let _ = Command::new(&adb_exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-s", &serial, "emu", "rotate"])
+            .output();
+    }
+    let out = Command::new(&adb_exe)
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-s",
             &serial,
             "shell",
             &format!(
-                "settings put system accelerometer_rotation 0; settings put system user_rotation {rot}"
+                "settings put system accelerometer_rotation 0; settings put system user_rotation {target_rot}"
             ),
         ])
-        .output();
+        .output()
+        .map_err(|e| format!("adb rotate failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "adb rotate failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
     Ok(())
 }
