@@ -310,7 +310,7 @@ pub fn build_gfxstream_avd_command(
     // In either case, clear only `snapshots/default_boot` (preserving `userdata-qemu.img`, apps,
     // and Play Store logins) and cold-boot once so a healthy matching snapshot is saved.
     let vm_sig = format!(
-        "{skin_spec}|{}|{}|{}|{}",
+        "{skin_spec}|{}|{}|{}|{}|mk1",
         opts.cpus,
         opts.ram_mb,
         opts.fps.clamp(30, 240),
@@ -365,7 +365,7 @@ pub fn build_gfxstream_avd_command(
          hw.lcd.height={lcd_h}\n\
          hw.lcd.vsync={}\n\
          hw.lcd.width={lcd_w}\n\
-         hw.mainKeys=no\n\
+         hw.mainKeys=yes\n\
          hw.ramSize={}\n\
          hw.sdCard=yes\n\
          hw.sensors.light=no\n\
@@ -444,6 +444,8 @@ pub fn build_gfxstream_avd_command(
             &format!("ro.product.name={}", dp.product_name()),
             "-prop",
             &format!("persist.sys.device_name={}", dp.friendly_name().replace(' ', "_")),
+            "-prop",
+            "qemu.hw.mainkeys=1",
         ]);
     if opts.cold_boot {
         cmd.args(["-no-snapshot-load", "-no-snapshot-save"]);
