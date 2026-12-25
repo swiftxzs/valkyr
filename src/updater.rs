@@ -286,7 +286,7 @@ for ($i = 0; $i -lt 200; $i++) {{
 }}
 Start-Sleep -Milliseconds 300
 $msi = '{msi_q}'
-$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msi, '/passive', '/norestart') -PassThru -Wait
+$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$msi`" /passive /norestart" -PassThru -Wait
 Start-Sleep -Milliseconds 400
 $exe = '{launch_q}'
 if (-not (Test-Path $exe)) {{ $exe = '{fallback_q}' }}
