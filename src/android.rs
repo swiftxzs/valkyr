@@ -1,13 +1,10 @@
-//! External high-performance 3D GPU runtime orchestrator:
-//! - Managed Google WHPX + `gfxstream` Vulkan/ANGLE runtime (`%LOCALAPPDATA%\DroidVM\gpu-runtime`)
+//! Official Google Android Emulator (`WHPX` + `gfxstream` Vulkan 1.4) orchestrator:
+//! - Managed Google Android Emulator runtime (`%LOCALAPPDATA%\Valkyr\gpu-runtime`)
 //! - Optional `crosvm.exe` or `qemu-system-x86_64.exe` on `PATH`
-//!
-//! Automatically provisions a self-contained DroidVM SDK/AVD directory pointing
-//! straight at our downloaded AOSP Android 14/15 `x86_64` image so one command
-//! boots full RTX/Vulkan hardware-accelerated Android Home Screen + ADB!
+//! - Automatic Windows High-Performance GPU (RTX/dGPU) preference + P-core priority tuning
 
 use crate::images::{
-    ImageFlavor, InstalledAndroidImage, droidvm_data_dir, find_installed_gpu_runtime,
+    ImageFlavor, InstalledAndroidImage, find_installed_gpu_runtime, valkyr_data_dir,
 };
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -15,6 +12,39 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+
+/// Register `emulator.exe` and `qemu-system-x86_64.exe` in Windows 11's DirectX
+/// `UserGpuPreferences` with `GpuPreference=2;SwapEffectUpgradeEnable=1;` so hybrid
+/// Optimus laptops (Intel iGPU + NVIDIA RTX dGPU) ALWAYS render Android on the discrete RTX GPU!
+fn ensure_high_perf_gpu_preference(emulator_exe: &Path) {
+    let mut targets = vec![emulator_exe.to_path_buf()];
+    if let Some(emu_dir) = emulator_exe.parent() {
+        let qemu = emu_dir
+            .join("qemu")
+            .join("windows-x86_64")
+            .join("qemu-system-x86_64.exe");
+        if qemu.is_file() {
+            targets.push(qemu);
+        }
+    }
+    for exe in targets {
+        let _ = Command::new("reg.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences",
+                "/v",
+                &exe.to_string_lossy(),
+                "/t",
+                "REG_SZ",
+                "/d",
+                "GpuPreference=2;SwapEffectUpgradeEnable=1;",
+                "/f",
+            ])
+            .output();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalVmm {
@@ -179,27 +209,44 @@ pub fn detect_external_vmm() -> Option<DetectedBackend> {
     None
 }
 
-/// Provision a self-contained AVD folder in `%LOCALAPPDATA%\DroidVM\avd\`
+/// Provision a self-contained AVD folder in `%LOCALAPPDATA%\Valkyr\avd\`
 /// backed by `installed` (AOSP or Google Play Store + ARM64 `libndk_translation`)
-/// and build the WHPX + RTX/Vulkan `gfxstream` launch command.
+/// and build the official Google Android Emulator WHPX + RTX/Vulkan launch command.
 pub fn build_gfxstream_avd_command(
     emulator_exe: &Path,
     installed: &InstalledAndroidImage,
     opts: &GfxstreamAvdOptions,
 ) -> Result<(Command, u16), String> {
-    let sdk_root = droidvm_data_dir().join("sdk");
-    let avd_home = droidvm_data_dir().join("avd");
+    ensure_high_perf_gpu_preference(emulator_exe);
+
+    let sdk_root = valkyr_data_dir().join("sdk");
+    let avd_home = valkyr_data_dir().join("avd");
     let flavor_tag = opts.flavor.sdk_tag();
     let base_avd = match opts.flavor {
-        ImageFlavor::Aosp => format!("droidvm_api{}", opts.api_level),
-        ImageFlavor::PlayStore => format!("droidvm_api{}_playstore", opts.api_level),
+        ImageFlavor::Aosp => format!("valkyr_api{}", opts.api_level),
+        ImageFlavor::PlayStore => format!("valkyr_api{}_playstore", opts.api_level),
     };
     let avd_name = if opts.instance_slot <= 1 {
-        base_avd
+        base_avd.clone()
     } else {
         format!("{base_avd}_i{}", opts.instance_slot)
     };
     let avd_dir = avd_home.join(format!("{avd_name}.avd"));
+
+    // Seamlessly migrate legacy `droidvm_api*` AVD folders so existing Play Store logins & games stay intact.
+    if opts.instance_slot <= 1 && !avd_dir.exists() {
+        let legacy_name = match opts.flavor {
+            ImageFlavor::Aosp => format!("droidvm_api{}", opts.api_level),
+            ImageFlavor::PlayStore => format!("droidvm_api{}_playstore", opts.api_level),
+        };
+        let legacy_dir = avd_home.join(format!("{legacy_name}.avd"));
+        let legacy_ini = avd_home.join(format!("{legacy_name}.ini"));
+        if legacy_dir.exists() {
+            let _ = fs::rename(&legacy_dir, &avd_dir);
+            let _ = fs::remove_file(&legacy_ini);
+        }
+    }
+
     let sysimg_rel = format!("system-images\\android-{}\\{flavor_tag}\\x86_64", opts.api_level);
     let sysimg_link = sdk_root.join(&sysimg_rel);
 
@@ -218,6 +265,10 @@ pub fn build_gfxstream_avd_command(
             .map_err(|e| format!("Failed to create system-images parent dir: {e}"))?;
     }
 
+    // Recreate junctions if broken (e.g. after migrating DroidVM -> Valkyr directory).
+    if sysimg_link.exists() && fs::read_dir(&sysimg_link).is_err() {
+        let _ = fs::remove_dir(&sysimg_link);
+    }
     if !sysimg_link.exists() {
         let status = Command::new("cmd.exe")
             .creation_flags(CREATE_NO_WINDOW)
@@ -237,6 +288,9 @@ pub fn build_gfxstream_avd_command(
 
     if let Some(emu_dir) = emulator_exe.parent() {
         let emu_link = sdk_root.join("emulator");
+        if emu_link.exists() && fs::read_dir(&emu_link).is_err() {
+            let _ = fs::remove_dir(&emu_link);
+        }
         if !emu_link.exists() {
             let _ = Command::new("cmd.exe")
                 .creation_flags(CREATE_NO_WINDOW)
@@ -288,6 +342,8 @@ pub fn build_gfxstream_avd_command(
 
     let dp = opts.device_profile;
     let cfg_path = avd_dir.join("config.ini");
+    // Strip unused emulated phone peripherals (cameras, mic, GPS, environmental sensors)
+    // and double ART/Dalvik heap to 1024 MB to eliminate micro-stutters in Unity/ARM64 games!
     let cfg_body = format!(
         "AvdId={avd_name}\n\
          PlayStore.enabled={playstore_enabled}\n\
@@ -298,16 +354,16 @@ pub fn build_gfxstream_avd_command(
          fastboot.forceColdBoot=no\n\
          hw.accelerometer=yes\n\
          hw.arc=false\n\
-         hw.audioInput=yes\n\
+         hw.audioInput=no\n\
          hw.battery=yes\n\
-         hw.camera.back=emulated\n\
-         hw.camera.front=emulated\n\
+         hw.camera.back=none\n\
+         hw.camera.front=none\n\
          hw.cpu.arch=x86_64\n\
          hw.cpu.ncore={}\n\
          hw.dPad=no\n\
          hw.device.manufacturer={}\n\
          hw.device.name={}\n\
-         hw.gps=yes\n\
+         hw.gps=no\n\
          hw.gpu.enabled=yes\n\
          hw.gpu.mode=host\n\
          hw.initialOrientation={orientation}\n\
@@ -319,8 +375,11 @@ pub fn build_gfxstream_avd_command(
          hw.mainKeys=no\n\
          hw.ramSize={}\n\
          hw.sdCard=yes\n\
+         hw.sensors.light=no\n\
+         hw.sensors.magnetic_field=no\n\
          hw.sensors.orientation=yes\n\
-         hw.sensors.proximity=yes\n\
+         hw.sensors.pressure=no\n\
+         hw.sensors.proximity=no\n\
          hw.trackBall=no\n\
          image.sysdir.1={sysimg_rel}\\\n\
          runtime.network.latency=none\n\
@@ -329,7 +388,7 @@ pub fn build_gfxstream_avd_command(
          skin.dynamic=yes\n\
          tag.display={tag_display}\n\
          tag.id={flavor_tag}\n\
-         vm.heapSize=512\n",
+         vm.heapSize=1024\n",
         dp.friendly_name(),
         opts.api_level,
         opts.instance_slot.max(1),
@@ -349,7 +408,9 @@ pub fn build_gfxstream_avd_command(
     };
 
     let mut cmd = Command::new(emulator_exe);
-    cmd.env("ANDROID_SDK_ROOT", &sdk_root)
+    // Above-normal process priority keeps guest vCPUs scheduled on high-clock P-cores!
+    cmd.creation_flags(ABOVE_NORMAL_PRIORITY_CLASS)
+        .env("ANDROID_SDK_ROOT", &sdk_root)
         .env("ANDROID_HOME", &sdk_root)
         .env("ANDROID_AVD_HOME", &avd_home)
         .args([
@@ -366,7 +427,7 @@ pub fn build_gfxstream_avd_command(
             "-port",
             &console_port.to_string(),
             "-feature",
-            "Vulkan,GLDirectMem,VulkanQueueSubmitWithCommands",
+            "Vulkan,GLDirectMem,VulkanQueueSubmitWithCommands,FastSnapshotV1",
             "-no-boot-anim",
             "-no-metrics",
             "-prop",

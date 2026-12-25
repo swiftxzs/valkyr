@@ -295,11 +295,11 @@ impl WhpxVm {
         };
 
         let blk0_dev = match cfg.disk_path {
-            Some(ref p) => VirtioBlk::open(p, true, "DROIDVM-SYSTEM")?,
+            Some(ref p) => VirtioBlk::open(p, true, "VALKYR-SYSTEM")?,
             None => VirtioBlk::empty(),
         };
         let blk1_dev = match cfg.vendor_disk_path {
-            Some(ref p) => VirtioBlk::open(p, true, "DROIDVM-VENDOR")?,
+            Some(ref p) => VirtioBlk::open(p, true, "VALKYR-VENDOR")?,
             None => VirtioBlk::empty(),
         };
 
@@ -343,7 +343,7 @@ impl WhpxVm {
                 13,
                 0x01_00_00,
                 1,
-                VirtioBlk::open(p, true, "DROIDVM-SYSTEM")?,
+                VirtioBlk::open(p, true, "VALKYR-SYSTEM")?,
                 false,
             )));
         }
@@ -364,7 +364,7 @@ impl WhpxVm {
                 14,
                 0x01_00_00,
                 1,
-                VirtioBlk::open(p, false, "DROIDVM-METADATA")?,
+                VirtioBlk::open(p, false, "VALKYR-METADATA")?,
                 false,
             )));
         }
@@ -374,7 +374,7 @@ impl WhpxVm {
                 15,
                 0x01_00_00,
                 1,
-                VirtioBlk::open(p, false, "DROIDVM-USERDATA")?,
+                VirtioBlk::open(p, false, "VALKYR-USERDATA")?,
                 false,
             )));
         }
@@ -384,7 +384,7 @@ impl WhpxVm {
                 16,
                 0x01_00_00,
                 1,
-                VirtioBlk::open(p, true, "DROIDVM-VENDOR")?,
+                VirtioBlk::open(p, true, "VALKYR-VENDOR")?,
                 false,
             )));
         }
@@ -479,7 +479,7 @@ impl WhpxVm {
             let stop_flag = timer_stop.clone();
             Some(
                 std::thread::Builder::new()
-                    .name("droidvm-pit-irq".into())
+                    .name("valkyr-pit-irq".into())
                     .spawn(move || {
                         while !stop_flag.load(Ordering::Acquire)
                             && !tel.stop_requested.load(Ordering::Acquire)
@@ -556,7 +556,7 @@ impl WhpxVm {
             let tel = telemetry.clone();
             let lock = emu_lock.clone();
             let handle = std::thread::Builder::new()
-                .name(format!("droidvm-whpx-vcpu{ap_idx}"))
+                .name(format!("valkyr-whpx-vcpu{ap_idx}"))
                 .spawn(move || {
                     let vcpu = part.adopt_vcpu(ap_idx);
                     run_vcpu_loop(&part, &vcpu, &devs, &tel, &lock, true)

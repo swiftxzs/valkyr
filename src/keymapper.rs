@@ -10,7 +10,7 @@
 //! - Live `F9` hot-reload of `.cfg` profiles from `%LOCALAPPDATA%\Valkyr\keymaps\` without restart.
 
 use crate::adb;
-use crate::images::droidvm_data_dir;
+use crate::images::valkyr_data_dir;
 use crate::overlay::{HudState, spawn_hud_overlay};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -263,13 +263,14 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-            // Always pass through Windows system keys & Valkyr's own F8/F9/F10/~ controls!
+            // Always pass through Windows system keys & Valkyr's own F8/F9/F10/F11/~ controls!
             let alt_held = (kb.flags.0 & 0x20) != 0;
             let is_system_combo = vk == 0x5B
                 || vk == 0x5C
                 || vk == 0x77 // F8
                 || vk == 0x78 // F9
                 || vk == 0x79 // F10
+                || vk == 0x7A // F11 rotate
                 || vk == 0xC0 // ~ Cursor-Lock toggle
                 || (alt_held && (vk == 0x09 || vk == 0x73));
 
@@ -473,9 +474,26 @@ pub struct KeymapProfile {
 }
 
 impl KeymapProfile {
-    /// Built-in gaming presets (`fps`, `moba`, `action`).
+    /// Built-in gaming presets (`fps`, `moba`, `action`, `runner`).
     pub fn preset(name: &str) -> Self {
         match name.to_ascii_lowercase().as_str() {
+            "runner" => Self {
+                name: "runner".into(),
+                joystick: JoystickBinding {
+                    cx: 0.50,
+                    cy: 0.55,
+                    radius: 0.22,
+                },
+                mouse_look: MouseLookBinding {
+                    enabled: false,
+                    cx: 0.50,
+                    cy: 0.50,
+                    sensitivity: 1.0,
+                },
+                taps: vec![
+                    TapBinding { name: "hoverboard".into(), vk: 0x20, x: 0.50, y: 0.55, skill_shot: false },
+                ],
+            },
             "moba" => Self {
                 name: "moba".into(),
                 joystick: JoystickBinding {
@@ -644,11 +662,11 @@ impl KeymapProfile {
 }
 
 pub fn keymaps_dir() -> PathBuf {
-    droidvm_data_dir().join("keymaps")
+    valkyr_data_dir().join("keymaps")
 }
 
-/// Load a named preset (`fps`/`moba`/`action`) or explicit `.cfg` file, writing
-/// default editable profiles into `%LOCALAPPDATA%\DroidVM\keymaps\` on first use.
+/// Load a named preset (`fps`/`moba`/`action`/`runner`) or explicit `.cfg` file, writing
+/// default editable profiles into `%LOCALAPPDATA%\Valkyr\keymaps\` on first use.
 pub fn load_or_create_profile(spec: &str) -> Result<(KeymapProfile, PathBuf), String> {
     let p = Path::new(spec);
     if p.is_file() {
@@ -949,6 +967,23 @@ impl ConsoleTouchClient {
         };
         self.send_line(&cmd)
     }
+    fn swipe(&mut self, slot: u8, x0: f32, y0: f32, x1: f32, y1: f32, landscape: bool) -> bool {
+        if !self.finger_down(slot, x0, y0, landscape) {
+            return false;
+        }
+        // Crisp 3-step 24ms flick swipe for runner games (Subway Surfers, Temple Run)!
+        for step in 1..=3 {
+            std::thread::sleep(Duration::from_millis(8));
+            let t = step as f32 / 3.0;
+            let nx = x0 + (x1 - x0) * t;
+            let ny = y0 + (y1 - y0) * t;
+            if !self.finger_move(slot, nx, ny, landscape) {
+                return false;
+            }
+        }
+        self.finger_up(slot)
+    }
+
     fn send_hw_key(&mut self, linux_code: u16, down: bool) -> bool {
         let v = if down { 1 } else { 0 };
         let cmd = format!("event send {EV_KEY}:{linux_code}:{v} {EV_SYN}:{SYN_REPORT}:0\n");
@@ -1061,7 +1096,12 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
     let mut prev_f8 = false;
     let mut prev_f9 = false;
     let mut prev_f10 = false;
+    let mut prev_f11 = false;
     let mut prev_tilde = false;
+    let mut prev_swipe_w = false;
+    let mut prev_swipe_s = false;
+    let mut prev_swipe_a = false;
+    let mut prev_swipe_d = false;
 
     let mut joy_active = false;
     let mut last_joy_pos = (profile.joystick.cx, profile.joystick.cy);
@@ -1233,6 +1273,21 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             }
             prev_f10 = f10;
 
+            // F11 (0x7A): live rotate Android between Portrait and Landscape!
+            let f11 = is_key_down(0x7A);
+            if f11 && !prev_f11 {
+                let next_land = focus_opt.as_ref().is_none_or(|f| !f.landscape);
+                std::thread::spawn(move || {
+                    let _ = adb::set_live_orientation(console_port, next_land);
+                });
+                hud_ver += 1;
+                println!(
+                    "[input-bridge:{console_port}] F11 -> Rotate to {}",
+                    if next_land { "Landscape" } else { "Portrait" }
+                );
+            }
+            prev_f11 = f11;
+
             // `~` (0xC0): toggle true FPS Cursor-Lock + Left-Click Fire in Joystick mode!
             let tilde = is_key_down(0xC0);
             if tilde && !prev_tilde && active_mode == InputMode::Joystick && profile.mouse_look.enabled {
@@ -1363,35 +1418,59 @@ fn run_keymapper_loop(cfg: InputBridgeConfig) {
             }
         }
 
-        // --- Joystick Mode: 1. WASD Virtual Joystick (Slot 0) ---
-        let mut dx = 0.0f32;
-        let mut dy = 0.0f32;
-        if is_key_down(0x57) { dy -= 1.0; }
-        if is_key_down(0x53) { dy += 1.0; }
-        if is_key_down(0x41) { dx -= 1.0; }
-        if is_key_down(0x44) { dx += 1.0; }
-
-        let mag = (dx * dx + dy * dy).sqrt();
-        if mag > 0.01 {
-            let nx = profile.joystick.cx + (dx / mag) * profile.joystick.radius;
-            let ny = profile.joystick.cy + (dy / mag) * profile.joystick.radius;
-            if !joy_active {
-                if !client.finger_down(0, profile.joystick.cx, profile.joystick.cy, focus.landscape)
-                {
-                    break;
-                }
-                let _ = client.finger_move(0, nx, ny, focus.landscape);
-                joy_active = true;
-                last_joy_pos = (nx, ny);
-            } else if (nx - last_joy_pos.0).abs() > 0.002 || (ny - last_joy_pos.1).abs() > 0.002 {
-                if !client.finger_move(0, nx, ny, focus.landscape) {
-                    break;
-                }
-                last_joy_pos = (nx, ny);
+        // --- Joystick Mode: 1. WASD (Instant Flick Swipes in `runner` preset, or Analog Joystick) ---
+        if profile.name.eq_ignore_ascii_case("runner") {
+            let sw = is_key_down(0x57) || is_key_down(0x26); // W / Up -> Jump swipe
+            let ss = is_key_down(0x53) || is_key_down(0x28); // S / Down -> Roll swipe
+            let sa = is_key_down(0x41) || is_key_down(0x25); // A / Left -> Left lane
+            let sd = is_key_down(0x44) || is_key_down(0x27); // D / Right -> Right lane
+            let (cx, cy, r) = (profile.joystick.cx, profile.joystick.cy, profile.joystick.radius);
+            if sw && !prev_swipe_w {
+                let _ = client.swipe(0, cx, cy, cx, (cy - r).max(0.10), focus.landscape);
             }
-        } else if joy_active {
-            let _ = client.finger_up(0);
-            joy_active = false;
+            if ss && !prev_swipe_s {
+                let _ = client.swipe(0, cx, cy, cx, (cy + r).min(0.90), focus.landscape);
+            }
+            if sa && !prev_swipe_a {
+                let _ = client.swipe(0, cx, cy, (cx - r).max(0.10), cy, focus.landscape);
+            }
+            if sd && !prev_swipe_d {
+                let _ = client.swipe(0, cx, cy, (cx + r).min(0.90), cy, focus.landscape);
+            }
+            prev_swipe_w = sw;
+            prev_swipe_s = ss;
+            prev_swipe_a = sa;
+            prev_swipe_d = sd;
+        } else {
+            let mut dx = 0.0f32;
+            let mut dy = 0.0f32;
+            if is_key_down(0x57) { dy -= 1.0; }
+            if is_key_down(0x53) { dy += 1.0; }
+            if is_key_down(0x41) { dx -= 1.0; }
+            if is_key_down(0x44) { dx += 1.0; }
+
+            let mag = (dx * dx + dy * dy).sqrt();
+            if mag > 0.01 {
+                let nx = profile.joystick.cx + (dx / mag) * profile.joystick.radius;
+                let ny = profile.joystick.cy + (dy / mag) * profile.joystick.radius;
+                if !joy_active {
+                    if !client.finger_down(0, profile.joystick.cx, profile.joystick.cy, focus.landscape)
+                    {
+                        break;
+                    }
+                    let _ = client.finger_move(0, nx, ny, focus.landscape);
+                    joy_active = true;
+                    last_joy_pos = (nx, ny);
+                } else if (nx - last_joy_pos.0).abs() > 0.002 || (ny - last_joy_pos.1).abs() > 0.002 {
+                    if !client.finger_move(0, nx, ny, focus.landscape) {
+                        break;
+                    }
+                    last_joy_pos = (nx, ny);
+                }
+            } else if joy_active {
+                let _ = client.finger_up(0);
+                joy_active = false;
+            }
         }
 
         // --- Joystick Mode: 2. FPS Mouse-Look (Continuous when Cursor-Lock ON, or RMB-Hold when OFF) ---

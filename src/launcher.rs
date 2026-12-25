@@ -1,20 +1,19 @@
-//! DroidVM Native Rust Gaming Launcher (`eframe`/`egui`).
+//! Valkyr Native Rust Android Gaming Studio (`eframe`/`egui`).
 //!
-//! Precision-hardware Operate-mode desktop studio UI:
-//! - Native Windows typography (`Segoe UI` / `Segoe UI Bold` / `Consolas` with graceful fallback)
-//! - Restrained obsidian surface hierarchy + single emerald primary signal accent
-//! - Consistent 1.5px geometric vector icons (no Unicode/emoji icon glyphs)
-//! - Unified segmented controls, hairline-divided lists (no nested cards), and keycap hints
+//! Powered by Google's official Android Emulator (WHPX + Vulkan 1.4 `gfxstream`):
 //! - Multi-version Android switcher (12L / 13 / 14 / 15 / 16 × Google Play + ARM64 or AOSP)
-//! - 1-click Gaming Debloat & reversible Restore via ADB + live download progress
-//! - Direct-manipulation Keymap Studio (drag WASD, RMB Look, and every hotkey directly on canvas)
+//! - Live Portrait / Landscape rotation (`F11` or 1-click button)
+//! - Automatic NVIDIA/dGPU high-performance preference + P-core priority + 120 Hz fixed perf mode
+//! - 3-mode live input bridge (`Joystick`, `External KB`, `Manual`), FPS Cursor-Lock (`~`),
+//!   MOBA directional skill-shots, and Runner flick-swipes (Subway Surfers)
+//! - Phone Model Spoofer, 1-click Gaming Debloat, Multi-Instance Manager & Drag-and-Drop APK
 
 use crate::adb;
 use crate::android::{DeviceProfile, ExternalVmm, GfxstreamAvdOptions, detect_external_vmm};
 use crate::gfxstream::{HostGpuCapabilities, probe_host_gpu};
 use crate::images::{
-    ImageFlavor, download_and_extract_with_progress, droidvm_data_dir, find_installed_gpu_runtime,
-    find_installed_image_flavor, install_gpu_runtime_with_progress,
+    ImageFlavor, download_and_extract_with_progress, find_installed_gpu_runtime,
+    find_installed_image_flavor, install_gpu_runtime_with_progress, valkyr_data_dir,
 };
 use crate::keymapper::{
     InputBridgeConfig, InputMode, KeymapProfile, TapBinding, load_or_create_profile, name_to_vk,
@@ -129,6 +128,7 @@ enum KeymapChoice {
     Fps,
     Moba,
     Action,
+    Runner,
 }
 
 impl KeymapChoice {
@@ -137,6 +137,7 @@ impl KeymapChoice {
             Self::Fps => "FPS",
             Self::Moba => "MOBA",
             Self::Action => "Action",
+            Self::Runner => "Runner",
         }
     }
 
@@ -145,6 +146,7 @@ impl KeymapChoice {
             Self::Fps => "fps",
             Self::Moba => "moba",
             Self::Action => "action",
+            Self::Runner => "runner",
         }
     }
 }
@@ -184,7 +186,6 @@ enum IconKind {
     Download,
     Tune,
     Terminal,
-    Cpu,
     Package,
     Save,
     Reset,
@@ -247,7 +248,7 @@ impl HardwareSnapshot {
     }
 }
 
-struct DroidVmLauncher {
+struct ValkyrLauncher {
     tab: NavTab,
     // Instance configuration
     selected_api: u32,
@@ -285,7 +286,7 @@ struct DroidVmLauncher {
     logo_tex: Option<egui::TextureHandle>,
 }
 
-impl DroidVmLauncher {
+impl ValkyrLauncher {
     fn new() -> Self {
         let hw = HardwareSnapshot::probe();
         let (editor_profile, editor_path) = load_or_create_profile("fps")
@@ -326,8 +327,8 @@ impl DroidVmLauncher {
             landscape: true,
             quick_boot: true,
             device_profile: DeviceProfile::RogPhone8,
-            hud_overlay: true,
-            live_hud_enabled: Arc::new(AtomicBool::new(true)),
+            hud_overlay: false,
+            live_hud_enabled: Arc::new(AtomicBool::new(false)),
             input_mode: InputMode::Joystick,
             live_input_mode: Arc::new(AtomicU8::new(InputMode::Joystick as u8)),
             keymap_choice: KeymapChoice::Fps,
@@ -358,7 +359,7 @@ impl DroidVmLauncher {
     }
 
     fn settings_path() -> PathBuf {
-        droidvm_data_dir().join("settings.cfg")
+        valkyr_data_dir().join("settings.cfg")
     }
 
     fn load_settings(&mut self) {
@@ -401,7 +402,7 @@ impl DroidVmLauncher {
                 }
                 "fps" => {
                     if let Ok(f) = v.parse::<u32>()
-                        && [60, 120].contains(&f)
+                        && [60, 120, 165, 240].contains(&f)
                     {
                         self.fps = f;
                     }
@@ -435,6 +436,7 @@ impl DroidVmLauncher {
                     self.keymap_choice = match v {
                         "moba" => KeymapChoice::Moba,
                         "action" => KeymapChoice::Action,
+                        "runner" => KeymapChoice::Runner,
                         _ => KeymapChoice::Fps,
                     };
                 }
@@ -562,7 +564,7 @@ impl DroidVmLauncher {
                 return;
             }
             dl.active = true;
-            dl.label = "WHPX + gfxstream Vulkan 3D Runtime".into();
+            dl.label = "Google Android Emulator (WHPX · Vulkan)".into();
             dl.phase = "Fetching manifest...".into();
             dl.done_bytes = 0;
             dl.total_bytes = 1;
@@ -570,7 +572,7 @@ impl DroidVmLauncher {
         }
         let dl_arc = self.download.clone();
         let logs = self.logs.clone();
-        self.log("Installing WHPX + gfxstream Vulkan 3D GPU runtime...");
+        self.log("Installing official Google Android Emulator (WHPX + Vulkan)...");
 
         std::thread::spawn(move || {
             let res = install_gpu_runtime_with_progress(|done, total, phase| {
@@ -586,20 +588,44 @@ impl DroidVmLauncher {
                 Ok(exe) => {
                     st.phase = "Installed".into();
                     if let Ok(mut g) = logs.lock() {
-                        g.push(format!("GPU 3D runtime ready: {}", exe.display()));
+                        g.push(format!("Google Android Emulator ready: {}", exe.display()));
                     }
                 }
                 Err(e) => {
                     st.error = Some(e.clone());
                     if let Ok(mut g) = logs.lock() {
-                        g.push(format!("GPU runtime install failed: {e}"));
+                        g.push(format!("Google Android Emulator install failed: {e}"));
                     }
                 }
             }
         });
     }
 
-    fn launch_selected(&mut self, pure_rust: bool) {
+    fn rotate_running(&mut self, port: Option<u16>, new_landscape: bool) {
+        self.landscape = new_landscape;
+        self.save_settings();
+        let ports: Vec<u16> = if let Some(p) = port {
+            vec![p]
+        } else {
+            self.instances.iter().map(|i| i.console_port).collect()
+        };
+        if ports.is_empty() {
+            self.log(format!(
+                "Orientation set to {} (will apply on launch).",
+                if new_landscape { "Landscape" } else { "Portrait" }
+            ));
+            return;
+        }
+        let lbl = if new_landscape { "Landscape" } else { "Portrait" };
+        self.log(format!("Rotating running Android to {lbl}..."));
+        for p in ports {
+            std::thread::spawn(move || {
+                let _ = adb::set_live_orientation(p, new_landscape);
+            });
+        }
+    }
+
+    fn launch_selected(&mut self) {
         let Some(installed) = find_installed_image_flavor(self.selected_api, self.selected_flavor)
         else {
             self.log(format!(
@@ -617,55 +643,8 @@ impl DroidVmLauncher {
         }
         let adb_port = console_port + 1;
 
-        if pure_rust {
-            let exe = match std::env::current_exe() {
-                Ok(p) => p,
-                Err(e) => {
-                    self.log(format!("Cannot locate valkyr.exe: {e}"));
-                    return;
-                }
-            };
-            let mut cmd = Command::new(exe);
-            cmd.args([
-                "--android",
-                &self.selected_api.to_string(),
-                "--pure-rust",
-                "--vcpus",
-                &self.cpus.min(4).to_string(),
-                "--ram-mb",
-                &(self.ram_gb * 1024).to_string(),
-                "--adb-port",
-                &adb_port.to_string(),
-            ]);
-            if self.selected_flavor == ImageFlavor::PlayStore {
-                cmd.arg("--playstore");
-            }
-            match cmd.spawn() {
-                Ok(child) => {
-                    self.log(format!(
-                        "Started Pure-Rust WHPX VMM #{slot} (PID {}) · ADB on 127.0.0.1:{adb_port}",
-                        child.id()
-                    ));
-                    self.instances.push(RunningInstance {
-                        slot,
-                        api_level: self.selected_api,
-                        flavor: self.selected_flavor,
-                        device_profile: self.device_profile,
-                        console_port,
-                        child,
-                        km_stop: Arc::new(AtomicBool::new(false)),
-                        km_reload: Arc::new(AtomicBool::new(false)),
-                        km_swap: Arc::new(Mutex::new(None)),
-                        km_handle: None,
-                    });
-                }
-                Err(e) => self.log(format!("Pure-Rust launch failed: {e}")),
-            }
-            return;
-        }
-
         let Some(ext) = detect_external_vmm() else {
-            self.log("GPU 3D runtime not installed — install it from the sidebar or Hardware tab.");
+            self.log("Google Android Emulator not installed — click 'Install Google Emulator' in the sidebar.");
             return;
         };
         let (width, height) = self.resolution.dims(self.landscape);
@@ -723,12 +702,17 @@ impl DroidVmLauncher {
                 self.live_hud_enabled
                     .store(self.hud_overlay, Ordering::Release);
 
-                // Apply friendly spoofed device name post-boot via ADB as well.
+                // Apply spoofed phone name + Android 14 Sustained Max Performance + refresh rate unlock!
+                let fps_target = self.fps;
                 adb::run_after_boot(
                     actual_port,
                     km_stop.clone(),
                     format!(
-                        "settings put global device_name '{}'",
+                        "settings put global device_name '{}'; \
+                         cmd power set-fixed-performance-mode-enabled true; \
+                         settings put system peak_refresh_rate {fps_target}.0; \
+                         settings put system min_refresh_rate {fps_target}.0; \
+                         settings put global animator_duration_scale 0",
                         self.device_profile.friendly_name()
                     ),
                 );
@@ -937,12 +921,6 @@ impl DroidVmLauncher {
         });
     }
 
-    fn launch_d3d11_demo(&self) {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = Command::new(exe).arg("--demo-window").spawn();
-            self.log("Opened built-in WHPX + Direct3D 11 DXGI Flip-Model hardware demo.");
-        }
-    }
 }
 
 // --- Shared Precision UI Components ---
@@ -1037,7 +1015,7 @@ fn draw_icon(painter: &egui::Painter, center: Pos2, size: f32, kind: IconKind, c
                 st,
             );
         }
-        IconKind::Hardware | IconKind::Cpu => {
+        IconKind::Hardware => {
             let core = Rect::from_center_size(center, Vec2::splat(r * 1.15));
             painter.rect_stroke(core, 2.0, st, egui::StrokeKind::Inside);
             for d in [-r * 0.32, r * 0.32] {
@@ -1355,7 +1333,7 @@ fn sidebar_nav_item(
     resp
 }
 
-impl eframe::App for DroidVmLauncher {
+impl eframe::App for ValkyrLauncher {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_settings();
         for inst in &mut self.instances {
@@ -1434,7 +1412,7 @@ impl eframe::App for DroidVmLauncher {
         }
 
         // --- Left Navigation Rail ---
-        egui::SidePanel::left("droidvm_rail")
+        egui::SidePanel::left("valkyr_rail")
             .resizable(false)
             .exact_width(220.0)
             .frame(
@@ -1489,11 +1467,11 @@ impl eframe::App for DroidVmLauncher {
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.add_space(2.0);
                     if self.hw.gpu_runtime_path.is_some() {
-                        status_badge(ui, "RTX 3D Runtime Ready", ACCENT, ACCENT_TINT, ACCENT);
+                        status_badge(ui, "Google Emulator Ready", ACCENT, ACCENT_TINT, ACCENT);
                     } else if action_button_full(
                         ui,
                         Some(IconKind::Download),
-                        "Install 3D Runtime",
+                        "Install Google Emulator",
                         BtnStyle::Primary,
                         !dl_active,
                     )
@@ -1535,7 +1513,7 @@ impl eframe::App for DroidVmLauncher {
             });
 
         // --- Bottom Telemetry & Activity Strip ---
-        egui::TopBottomPanel::bottom("droidvm_footer")
+        egui::TopBottomPanel::bottom("valkyr_footer")
             .resizable(false)
             .exact_height(78.0)
             .frame(
@@ -1565,6 +1543,9 @@ impl eframe::App for DroidVmLauncher {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new("Rotate").font(body_font(11.0)).color(TEXT_MUTED));
+                        keycap(ui, "F11");
+                        ui.add_space(6.0);
                         ui.label(RichText::new("HUD").font(body_font(11.0)).color(TEXT_MUTED));
                         keycap(ui, "F10");
                         ui.add_space(6.0);
@@ -1689,7 +1670,7 @@ impl eframe::App for DroidVmLauncher {
     }
 }
 
-impl DroidVmLauncher {
+impl ValkyrLauncher {
     fn render_instances_tab(&mut self, ui: &mut egui::Ui, dl_active: bool, opt_active: bool) {
         // Page Header
         ui.horizontal(|ui| {
@@ -1794,7 +1775,7 @@ impl DroidVmLauncher {
                     if action_button(ui, Some(IconKind::Play), launch_lbl, BtnStyle::Primary, true)
                         .clicked()
                     {
-                        self.launch_selected(false);
+                        self.launch_selected();
                     }
                     if action_button(
                         ui,
@@ -1807,16 +1788,16 @@ impl DroidVmLauncher {
                     {
                         self.run_gaming_debloat(true, None);
                     }
-                    if action_button(
-                        ui,
-                        Some(IconKind::Cpu),
-                        "Pure-Rust WHPX",
-                        BtnStyle::Secondary,
-                        true,
-                    )
-                    .clicked()
+                    let rot_lbl = if self.landscape {
+                        "Switch to Portrait"
+                    } else {
+                        "Switch to Landscape"
+                    };
+                    if action_button(ui, Some(IconKind::Reset), rot_lbl, BtnStyle::Secondary, true)
+                        .clicked()
                     {
-                        self.launch_selected(true);
+                        let next = !self.landscape;
+                        self.rotate_running(None, next);
                     }
                     if action_button(ui, Some(IconKind::Terminal), "ADB Shell", BtnStyle::Ghost, true)
                         .clicked()
@@ -1954,16 +1935,25 @@ impl DroidVmLauncher {
                     );
 
                     row_lbl(ui, "Refresh Rate");
-                    settings_changed |=
-                        segmented_control(ui, &mut self.fps, &[(60, "60 FPS"), (120, "120 FPS")]);
+                    settings_changed |= segmented_control(
+                        ui,
+                        &mut self.fps,
+                        &[(60, "60"), (120, "120"), (165, "165"), (240, "240 FPS")],
+                    );
                     ui.end_row();
 
                     row_lbl(ui, "Orientation");
-                    settings_changed |= segmented_control(
+                    if segmented_control(
                         ui,
                         &mut self.landscape,
                         &[(true, "Landscape"), (false, "Portrait")],
-                    );
+                    ) {
+                        settings_changed = true;
+                        if !self.instances.is_empty() {
+                            let target_land = self.landscape;
+                            self.rotate_running(None, target_land);
+                        }
+                    }
 
                     row_lbl(ui, "Keymap Preset");
                     if segmented_control(
@@ -1973,6 +1963,7 @@ impl DroidVmLauncher {
                             (KeymapChoice::Fps, KeymapChoice::Fps.label()),
                             (KeymapChoice::Moba, KeymapChoice::Moba.label()),
                             (KeymapChoice::Action, KeymapChoice::Action.label()),
+                            (KeymapChoice::Runner, KeymapChoice::Runner.label()),
                         ],
                     ) {
                         settings_changed = true;
@@ -2080,7 +2071,7 @@ impl DroidVmLauncher {
                 (33, ImageFlavor::PlayStore, "Lighter RAM footprint · Android 13 + Play Store + ARM64"),
                 (35, ImageFlavor::PlayStore, "Android 15 desktop windowing · Play Store + ARM64"),
                 (36, ImageFlavor::PlayStore, "Android 16 preview · Play Store + ARM64"),
-                (34, ImageFlavor::Aosp, "Clean zero-GMS AOSP 14 · 687 MiB · Pure-Rust WHPX ready"),
+                (34, ImageFlavor::Aosp, "Clean zero-GMS AOSP 14 · 687 MiB"),
                 (32, ImageFlavor::Aosp, "Lightweight zero-GMS AOSP 12L · 637 MiB"),
             ];
 
@@ -2186,12 +2177,18 @@ impl DroidVmLauncher {
             let mut preset_sel = match self.editor_preset.as_str() {
                 "moba" => "moba",
                 "action" => "action",
+                "runner" => "runner",
                 _ => "fps",
             };
             if segmented_control(
                 ui,
                 &mut preset_sel,
-                &[("fps", "FPS"), ("moba", "MOBA"), ("action", "Action")],
+                &[
+                    ("fps", "FPS"),
+                    ("moba", "MOBA"),
+                    ("action", "Action"),
+                    ("runner", "Runner"),
+                ],
             ) && let Ok((prof, path)) = load_or_create_profile(preset_sel)
             {
                 self.editor_preset = preset_sel.into();
@@ -2748,8 +2745,8 @@ impl DroidVmLauncher {
                     TEXT_PRIMARY,
                 ),
                 ("Host Vulkan Runtime", vk_str, TEXT_PRIMARY),
-                ("3D gfxstream Runtime", rt_str, TEXT_SECONDARY),
-                ("ADB Bridge", adb_str, TEXT_SECONDARY),
+                ("Google Android Emulator", rt_str, TEXT_SECONDARY),
+                ("Android Debug Bridge (ADB)", adb_str, TEXT_SECONDARY),
             ];
 
             for (i, (k, v, col)) in rows.iter().enumerate() {
@@ -2779,22 +2776,11 @@ impl DroidVmLauncher {
                     self.hw = HardwareSnapshot::probe();
                     self.log("Re-probed WHPX, XApic, DXGI GPU, Vulkan, and ADB.");
                 }
-                if action_button(
-                    ui,
-                    Some(IconKind::Cpu),
-                    "WHPX + D3D11 Hardware Demo",
-                    BtnStyle::Secondary,
-                    true,
-                )
-                .clicked()
-                {
-                    self.launch_d3d11_demo();
-                }
                 if self.hw.gpu_runtime_path.is_none()
                     && action_button(
                         ui,
                         Some(IconKind::Download),
-                        "Install 3D Runtime",
+                        "Install Google Emulator",
                         BtnStyle::Primary,
                         !dl_active,
                     )
@@ -2950,7 +2936,7 @@ pub fn run_launcher() -> Result<(), String> {
             visuals.selection.bg_fill = ACCENT_TINT;
             visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(DroidVmLauncher::new()))
+            Ok(Box::new(ValkyrLauncher::new()))
         }),
     )
     .map_err(|e| format!("Failed to start Valkyr Launcher: {e}"))

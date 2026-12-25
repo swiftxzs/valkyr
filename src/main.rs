@@ -62,7 +62,7 @@ fn print_help() {
            --input-mode <joystick|manual|external>  Initial input mode (F8 cycles live in-game)\n\
            --no-hud                    Start with transparent in-game HUD overlay hidden (F10 toggles)\n\
            --keymap <fps|moba|action|PATH>  Keymap profile for Joystick mode (F9 hot-reload)\n\
-           --pure-rust                 Force DroidVM's built-in pure-Rust WHPX VMM (with --android)\n\
+           --pure-rust                 Force Valkyr's built-in pure-Rust WHPX VMM (with --android)\n\
            --headless                  Run WHPX guest headless (serial console / benchmark mode)\n\
            --timeout-secs <N>          Stop headless Linux/Android guest cleanly after N seconds\n\
            --frames <N>                Stop built-in WHPX guest after N rendered frames (0 = continuous)\n\
@@ -327,7 +327,7 @@ fn real_main() -> Result<(), String> {
             );
         }
         println!(
-            "\nRecommended for mobile gaming:\n  droidvm --download-android 34 --playstore\n  droidvm --android 34 --gaming"
+            "\nRecommended for mobile gaming:\n  valkyr --download-android 34 --playstore\n  valkyr --android 34 --gaming"
         );
         return Ok(());
     }
@@ -335,7 +335,7 @@ fn real_main() -> Result<(), String> {
     if install_gpu_rt {
         let exe = images::install_gpu_runtime()?;
         println!(
-            "Installed Windows WHPX + gfxstream Vulkan/ANGLE 3D runtime:\n  Binary : {}\n\nLaunch full 3D Android 14 Home Screen with:\n  droidvm --android 34 --gpu-3d",
+            "Installed official Google Android Emulator (WHPX + Vulkan):\n  Binary : {}\n\nLaunch Android 14 Gaming Mode with:\n  valkyr --android 34 --gaming",
             exe.display()
         );
         return Ok(());
@@ -391,7 +391,7 @@ fn real_main() -> Result<(), String> {
             let img = images::find_installed_image_flavor(api, images::ImageFlavor::PlayStore)
                 .ok_or_else(|| {
                     format!(
-                        "Android API {api} Play Store + ARM64 image is not downloaded yet.\nRun: droidvm --download-android {api} --playstore"
+                        "Android API {api} Play Store + ARM64 image is not downloaded yet.\nRun: valkyr --download-android {api} --playstore"
                     )
                 })?;
             (images::ImageFlavor::PlayStore, img)
@@ -405,7 +405,7 @@ fn real_main() -> Result<(), String> {
             (images::ImageFlavor::Aosp, img)
         } else {
             return Err(format!(
-                "Android API {api} is not downloaded yet. Run: droidvm --download-android {api} --playstore"
+                "Android API {api} is not downloaded yet. Run: valkyr --download-android {api} --playstore"
             ));
         };
 
@@ -418,7 +418,7 @@ fn real_main() -> Result<(), String> {
         };
         if use_external {
             let ext = android::detect_external_vmm().ok_or_else(|| {
-                "No 3D GPU runtime installed yet. Run: droidvm --install-gpu-runtime".to_string()
+                "Google Android Emulator runtime not installed yet. Run: valkyr --install-gpu-runtime".to_string()
             })?;
             let ram_mb = if ram_set {
                 cfg.ram_mb
@@ -548,7 +548,7 @@ fn real_main() -> Result<(), String> {
         }
         // Boot real Android GKI `kernel-ranchu` + `ramdisk.img` + VirtIO-PCI Modern disks
         // (`system.img` = vbmeta+super, `metadata-rw.img` @ PCI 00:06.0, `userdata-rw.img` = vdc, `vendor.img`)
-        // directly on DroidVM's pure-Rust WHPX VMM!
+        // directly on Valkyr's pure-Rust WHPX VMM!
         cfg.ram_mb = cfg.ram_mb.max(2048);
         let metadata_rw = installed.ensure_writable_disk(
             installed.encryptionkey_img.as_deref(),
@@ -628,7 +628,7 @@ fn real_main() -> Result<(), String> {
     let vm_ctrl = vm.control();
     let vmm_telemetry = telemetry.clone();
     let vmm_handle = std::thread::Builder::new()
-        .name("droidvm-whpx-vcpu0".into())
+        .name("valkyr-whpx-vcpu0".into())
         .spawn(move || vm.run())
         .map_err(|e| format!("Failed to spawn WHPX vCPU thread: {e}"))?;
 
@@ -639,7 +639,7 @@ fn real_main() -> Result<(), String> {
     match vmm_handle.join() {
         Ok(Ok(summary)) => {
             println!(
-                "DroidVM exited ({}): {} frames in {} ms ({} VM exits, {} IRQs, xapic={})",
+                "Valkyr exited ({}): {} frames in {} ms ({} VM exits, {} IRQs, xapic={})",
                 summary.exit_reason,
                 summary.frames,
                 summary.elapsed_ms,
@@ -909,7 +909,7 @@ mod tests {
         assert!(
             summary
                 .serial_output
-                .contains("[droidvm-guest] x86_64 WHPX Long Mode active")
+                .contains("[valkyr-guest] x86_64 WHPX Long Mode active")
         );
         assert!(summary.mmio_exits >= 11);
         assert!(summary.pio_exits > 60);

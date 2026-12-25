@@ -187,10 +187,10 @@ impl InstalledAndroidImage {
 }
 
 pub fn images_root_dir() -> PathBuf {
-    droidvm_data_dir().join("images")
+    valkyr_data_dir().join("images")
 }
 
-pub fn droidvm_data_dir() -> PathBuf {
+pub fn valkyr_data_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let base = PathBuf::from(local);
         let valkyr = base.join("Valkyr");
@@ -199,6 +199,9 @@ pub fn droidvm_data_dir() -> PathBuf {
         }
         let legacy = base.join("DroidVM");
         if legacy.exists() {
+            if fs::rename(&legacy, &valkyr).is_ok() {
+                return valkyr;
+            }
             return legacy;
         }
         valkyr
@@ -208,7 +211,7 @@ pub fn droidvm_data_dir() -> PathBuf {
 }
 
 pub fn gpu_runtime_dir() -> PathBuf {
-    droidvm_data_dir().join("gpu-runtime")
+    valkyr_data_dir().join("gpu-runtime")
 }
 
 #[derive(Debug, Clone)]
@@ -301,7 +304,7 @@ pub fn install_gpu_runtime_with_progress<F: FnMut(u64, u64, &str)>(
     if let Some(existing) = find_installed_gpu_runtime() {
         return Ok(existing);
     }
-    on_progress(0, 1, "Fetching GPU runtime manifest...");
+    on_progress(0, 1, "Fetching Google Android Emulator manifest...");
     let pkg = fetch_stable_gpu_runtime()?;
     let dest_dir = gpu_runtime_dir();
     fs::create_dir_all(&dest_dir)
@@ -309,7 +312,7 @@ pub fn install_gpu_runtime_with_progress<F: FnMut(u64, u64, &str)>(
     let zip_path = dest_dir.join(&pkg.zip_filename);
 
     println!(
-        "Downloading official WHPX + gfxstream Vulkan/ANGLE 3D runtime v{} ({:.1} MiB)\n  URL : https://{REPO_HOST}{TOOLS_BASE_PATH}{}\n  Dest: {}",
+        "Downloading official Google Android Emulator v{} ({:.1} MiB)\n  URL : https://{REPO_HOST}{TOOLS_BASE_PATH}{}\n  Dest: {}",
         pkg.version,
         pkg.size_mib(),
         pkg.zip_filename,
@@ -317,20 +320,24 @@ pub fn install_gpu_runtime_with_progress<F: FnMut(u64, u64, &str)>(
     );
     let url_path = format!("{TOOLS_BASE_PATH}{}", pkg.zip_filename);
     winhttp_download_file_cb(REPO_HOST, &url_path, &zip_path, pkg.size_bytes, |done, total| {
-        on_progress(done, total, "Downloading GPU 3D runtime...");
+        on_progress(done, total, "Downloading Google Android Emulator...");
     })?;
 
-    on_progress(pkg.size_bytes, pkg.size_bytes.max(1), "Extracting GPU 3D runtime...");
-    println!("Extracting GPU 3D runtime...");
+    on_progress(
+        pkg.size_bytes,
+        pkg.size_bytes.max(1),
+        "Extracting Google Android Emulator...",
+    );
+    println!("Extracting Google Android Emulator...");
     let status = Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
             "-Command",
-            "Expand-Archive -LiteralPath $env:DROIDVM_ZIP -DestinationPath $env:DROIDVM_DST -Force",
+            "Expand-Archive -LiteralPath $env:VALKYR_ZIP -DestinationPath $env:VALKYR_DST -Force",
         ])
-        .env("DROIDVM_ZIP", &zip_path)
-        .env("DROIDVM_DST", &dest_dir)
+        .env("VALKYR_ZIP", &zip_path)
+        .env("VALKYR_DST", &dest_dir)
         .status()
         .map_err(|e| format!("Failed to extract GPU runtime archive: {e}"))?;
     if !status.success() {
@@ -538,10 +545,10 @@ pub fn download_and_extract_with_progress<F: FnMut(u64, u64, &str)>(
         .args([
             "-NoProfile",
             "-Command",
-            "Expand-Archive -LiteralPath $env:DROIDVM_ZIP -DestinationPath $env:DROIDVM_DST -Force",
+            "Expand-Archive -LiteralPath $env:VALKYR_ZIP -DestinationPath $env:VALKYR_DST -Force",
         ])
-        .env("DROIDVM_ZIP", &zip_path)
-        .env("DROIDVM_DST", &dest_dir)
+        .env("VALKYR_ZIP", &zip_path)
+        .env("VALKYR_DST", &dest_dir)
         .status()
         .map_err(|e| format!("Failed to extract archive: {e}"))?;
     if !status.success() {
@@ -631,7 +638,7 @@ impl Drop for WinHttpHandle {
 }
 
 fn open_https_request(host: &str, path: &str) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle), String> {
-    let ua = to_wide("DroidVM/0.1");
+    let ua = to_wide("Valkyr/0.4");
     let session = unsafe {
         WinHttpOpen(
             PCWSTR(ua.as_ptr()),

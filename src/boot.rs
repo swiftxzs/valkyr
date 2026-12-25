@@ -256,7 +256,7 @@ pub fn load_builtin_whpx_guest(
     setup_long_mode_page_tables(mem)?;
 
     const MSG_GPA: u64 = 0x0010_2000;
-    let banner = b"[droidvm-guest] x86_64 WHPX Long Mode active | VirtIO-MMIO ready | Direct FB 0xE0000000\r\n\0";
+    let banner = b"[valkyr-guest] x86_64 WHPX Long Mode active | VirtIO-MMIO ready | Direct FB 0xE0000000\r\n\0";
     mem.write_bytes(MSG_GPA, banner)?;
 
     let mut code: Vec<u8> = Vec::with_capacity(512);

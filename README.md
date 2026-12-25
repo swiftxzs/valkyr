@@ -5,8 +5,8 @@
 <h1 align="center">Valkyr — Pure-Rust Windows Android Gaming Emulator</h1>
 
 <p align="center">
-  <strong>Lightweight (~4 MB) native Rust Android gaming studio and WHPX hypervisor for Windows 11.</strong><br/>
-  Android 12L–16 with Google Play Store + ARM64 (<code>libndk_translation</code>), RTX Vulkan 1.4 <code>gfxstream</code> 120 FPS rendering, 1-click Gaming Debloat, interactive 125 Hz multi-touch Keymap Studio, and a built-in pure-Rust WHPX SMP VMM.
+  <strong>Lightweight (~4 MB) native Rust Android gaming studio powered by Google's official Android Emulator (WHPX + RTX Vulkan 1.4).</strong><br/>
+  Android 12L–16 with Google Play Store + ARM64 (<code>libndk_translation</code>), 60–240 FPS Vulkan rendering, live Portrait/Landscape rotation, Phone Model Spoofer, 1-click Gaming Debloat, External Keyboard connector, and interactive Keymap Studio.
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@
 
 ![Schematic showcase of Valkyr: WHPX + RTX Vulkan 1.4 120 FPS Android engine, interactive 125 Hz multi-touch Keymap Studio, and pure-Rust VirtIO-PCI SMP VMM](docs/images/valkyr-showcase.svg)
 
-**Valkyr** is a single-binary (~4 MB) native Rust Windows Android emulator with **no Electron, no bundled browser, and zero telemetry**. It pairs a fast `egui` gaming studio launcher with two execution engines: an **RTX Vulkan 1.4 (`gfxstream`) 3D Gaming Mode** running official Google Play Store + ARM64 Android 12L–16 images over WHPX, and a **built-in pure-Rust WHPX SMP hypervisor** implementing ACPI 2.0+, IOAPIC, VirtIO-PCI Modern (`virtio-gpu`, `virtio-blk`, `virtio-vsock`, `virtio-input`, `virtio-console`), and a Direct3D 11 DXGI Flip-Model display frontend.
+**Valkyr** is a single-binary (~4 MB) native Rust Windows Android gaming studio with **no Electron, no bundled browser, and zero telemetry**. It pairs a fast `egui` launcher with **Google's official Android Emulator (`WHPX` + `gfxstream` Vulkan 1.4)** running unmodified Android 12L–16 Google Play Store + ARM64 images — automatically forcing NVIDIA/discrete High-Performance GPU selection, P-core process priority, stripped idle peripherals, 1024 MB ART heap, and 60/120/165/240 Hz fixed performance mode.
 
 ## What you can do
 
@@ -38,8 +38,8 @@
 | Area | Key Capabilities | Highlights |
 | --- | --- | --- |
 | **Android Instances & Multi-Instance** | Switch between **Android 12L, 13, 14, 15, and 16** across **Google Play + ARM64** (`libndk_translation`) and clean **AOSP** images with live download progress bars. Run **multiple Android windows simultaneously** on auto-assigned ports (`5554`, `5556`, ...), drag-and-drop `.apk` files straight onto the window to install, and persist all settings automatically in `settings.cfg`. | `Multi-Instance` · `APK Drag-Drop` |
-| **Phone Spoofer, Performance & Debloat** | Spoof flagship gaming phone profiles (**ASUS ROG Phone 8 Pro**, **Samsung Galaxy S24 Ultra**, **RedMagic 9 Pro**, **OnePlus 12**, **Google Pixel 8 Pro**), tune `2–8` vCPUs, `2–8 GB` RAM, `720p–1080p`, **60 / 120 FPS**, and **Quick-Boot (~4s)**. Built-in **1-Click Gaming Debloat** disables ~30 non-essential Google/phone bloat packages & sets `0x` animations (reversible anytime). | `Phone Model Spoofer` · `120 FPS Vulkan` |
-| **3-Mode Input, FPS Lock, MOBA Aim & HUD** | Switch live (`F8` or 1-click) between **`Joystick`**, **`External KB`** (physical USB/BT hardware keyboard via Linux `EV_KEY` + soft-IME hide), and **`Manual`**. Includes **True FPS Cursor-Lock + Left-Click Fire (`~`)**, **MOBA Directional Skill-Shot Aiming**, a **transparent click-through in-game HUD overlay (`F10`)**, and a full **Keymap Studio** (drag, add, click-to-rebind, delete, instant live save). | `FPS Cursor-Lock` · `Click-Through HUD` |
+| **Phone Spoofer, Performance & Debloat** | Spoof flagship gaming phone profiles (**ASUS ROG Phone 8 Pro**, **Samsung Galaxy S24 Ultra**, **RedMagic 9 Pro**, **OnePlus 12**, **Google Pixel 8 Pro**), tune `2–8` vCPUs, `2–8 GB` RAM, `720p–1080p`, **60 / 120 / 165 / 240 FPS**, live **Portrait / Landscape rotation (`F11`)**, and **Quick-Boot (~4s)**. Forces Windows High-Performance RTX GPU + P-core priority + Android Sustained Max Performance + 1-click reversible Gaming Debloat. | `Up to 240 FPS` · `Live Rotate (F11)` |
+| **3-Mode Input, FPS Lock, MOBA & Runner** | Switch live (`F8` or 1-click) between **`Joystick`** (`FPS`, `MOBA`, `Action`, and **`Runner`** flick-swipes for Subway Surfers), **`External KB`** (physical USB/BT hardware keyboard via Linux `EV_KEY`), and **`Manual`**. Includes **True FPS Cursor-Lock + Left-Click Fire (`~`)**, **MOBA Skill-Shot Aiming**, **click-through HUD (`F10`)**, and full **Keymap Studio** rebinding. | `FPS / MOBA / Runner` · `External KB` |
 | **Built-in Pure-Rust WHPX VMM** | Zero-driver hardware virtualization via `WinHvPlatform.dll` + `WinHvEmulation.dll`, 4-vCPU SMP with in-kernel `XApic`, full `VirtIO-PCI Modern` device bus, `VirtioVsock` host TCP `127.0.0.1:5555` ↔ guest `adbd` bridge, and a Win32 + Direct3D 11 DXGI Flip-Model presenter. | `Zero Drivers` · `1,690 Guest FPS` |
 
 ## Screenshots
@@ -73,7 +73,7 @@
 - Vulkan-capable GPU (verified on **NVIDIA GeForce RTX 5070 Laptop GPU · Vulkan 1.4.357**)
 
 ### Quick start (Windows Installer or Portable)
-1. Download **[`Valkyr-0.3.0.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB Windows installer — adds Start Menu & Desktop shortcuts, adds `valkyr` to `PATH`, and supports clean upgrades/uninstalls) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
+1. Download **[`Valkyr-0.4.0.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB per-user Windows installer — no UAC needed, adds Start Menu & Desktop shortcuts + `PATH`) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
 2. Open **Valkyr** from the Start Menu or Desktop shortcut (zero console window flash).
 3. Click **Install 3D Runtime** (one-time) and **Download** on **Android 14 · Google Play + ARM64** (recommended) or **Android 12L** (ultra-light gaming).
 4. Click **Launch Android** — once on the Home Screen, click **Optimize & Debloat** for lower idle RAM and smoother 120 FPS frame pacing.
@@ -135,7 +135,8 @@ cargo build --release
 | `F8` | Live cycle input mode: **Joystick → External KB → Manual** (releases all active fingers/keys) |
 | `~` (Backtick) | Toggle **True FPS Cursor-Lock** (continuous mouse aim + **Left-Click = Fire**, **Right-Click = Aim**, `Esc` unlocks) |
 | `F9` | Hot-reload `.cfg` profile live without restarting Android *(Save Profile also reloads live automatically)* |
-| `F10` | Toggle transparent click-through **In-Game HUD Overlay** |
+| `F10` | Toggle transparent click-through **In-Game HUD Overlay** *(leave Off for max Direct Flip FPS)* |
+| `F11` | Live rotate running Android between **Portrait** and **Landscape** |
 
 </details>
 

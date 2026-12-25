@@ -138,10 +138,11 @@ fn run_gaming_profile(target: Option<&str>, debloat: bool) -> Result<GamingOptim
              settings put global stay_on_while_plugged_in 3 >/dev/null 2>&1; \
              settings put secure location_mode 0 >/dev/null 2>&1; \
              settings put global bluetooth_on 0 >/dev/null 2>&1; \
+             cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1; \
              bmgr enable false >/dev/null 2>&1; \
              sleep 1; \
              MEM_AFTER=$(awk '/MemAvailable/ {{print $2}}' /proc/meminfo); \
-             echo \"DROIDVM_OPT:$COUNT:$MEM_BEFORE:$MEM_AFTER\""
+             echo \"VALKYR_OPT:$COUNT:$MEM_BEFORE:$MEM_AFTER\""
         )
     } else {
         format!(
@@ -159,7 +160,7 @@ fn run_gaming_profile(target: Option<&str>, debloat: bool) -> Result<GamingOptim
              settings put global animator_duration_scale 1.0 >/dev/null 2>&1; \
              bmgr enable true >/dev/null 2>&1; \
              MEM_AFTER=$(awk '/MemAvailable/ {{print $2}}' /proc/meminfo); \
-             echo \"DROIDVM_OPT:$COUNT:$MEM_BEFORE:$MEM_AFTER\""
+             echo \"VALKYR_OPT:$COUNT:$MEM_BEFORE:$MEM_AFTER\""
         )
     };
 
@@ -183,7 +184,7 @@ fn run_gaming_profile(target: Option<&str>, debloat: bool) -> Result<GamingOptim
     }
 
     for line in stdout.lines() {
-        if let Some(rest) = line.trim().strip_prefix("DROIDVM_OPT:") {
+        if let Some(rest) = line.trim().strip_prefix("VALKYR_OPT:") {
             let parts: Vec<&str> = rest.split(':').collect();
             let modified_count = parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
             let ram_before = parts.get(1).and_then(|s| s.parse::<u64>().ok()).map(|kb| kb / 1024);
@@ -236,4 +237,28 @@ pub fn run_after_boot(
             std::thread::sleep(Duration::from_millis(800));
         }
     });
+}
+
+/// Live-rotate a running Google Android Emulator instance between Portrait (`landscape = false`)
+/// and Landscape (`landscape = true`) without restarting Android.
+pub fn set_live_orientation(console_port: u16, landscape: bool) -> Result<(), String> {
+    let adb_exe = find_adb().ok_or_else(|| "adb.exe not found".to_string())?;
+    let serial = format!("emulator-{console_port}");
+    let rot = if landscape { "1" } else { "0" };
+    let _ = Command::new(&adb_exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-s", &serial, "emu", "rotate"])
+        .output();
+    let _ = Command::new(&adb_exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-s",
+            &serial,
+            "shell",
+            &format!(
+                "settings put system accelerometer_rotation 0; settings put system user_rotation {rot}"
+            ),
+        ])
+        .output();
+    Ok(())
 }

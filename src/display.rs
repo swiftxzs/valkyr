@@ -106,7 +106,7 @@ fn save_bmp_screenshot(fb: &SharedFramebuffer) -> Result<String, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let path = dir.join(format!("droidvm-{ts}.bmp"));
+    let path = dir.join(format!("valkyr-{ts}.bmp"));
 
     let w = fb.width;
     let h = fb.height;
@@ -351,7 +351,7 @@ unsafe extern "system" fn main_wnd_proc(
                         if images::find_installed_image(34).is_some() {
                             set_notice(
                                 &notice,
-                                "Android 14 x86_64 installed! Launch with: droidvm --android 34",
+                                "Android 14 x86_64 installed! Launch with: valkyr --android 34",
                             );
                         } else {
                             set_notice(&notice, "Downloading official Android 14 x86_64...");
@@ -451,9 +451,9 @@ pub fn run_window(
     let dark_brush = unsafe { CreateSolidBrush(COLORREF(0x00120F0D)) };
     let bar_brush = unsafe { CreateSolidBrush(COLORREF(0x001D1816)) };
 
-    let main_class = to_wide("DroidVmStudioWindow");
-    let vp_class = to_wide("DroidVmDxgiViewport");
-    let title = to_wide(&format!("DroidVM · {mode_label}"));
+    let main_class = to_wide("ValkyrStudioWindow");
+    let vp_class = to_wide("ValkyrDxgiViewport");
+    let title = to_wide(&format!("Valkyr · {mode_label}"));
 
     let wc_main = WNDCLASSW {
         style: CS_HREDRAW | CS_VREDRAW,
