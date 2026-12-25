@@ -210,7 +210,7 @@ pub fn detect_external_vmm() -> Option<DetectedBackend> {
 }
 
 /// Provision a self-contained AVD folder in `%LOCALAPPDATA%\Valkyr\avd\`
-/// backed by `installed` (AOSP or Google Play Store + ARM64 `libndk_translation`)
+/// backed by `installed` (Google Play Store + ARM64 `libndk_translation`)
 /// and build the official Google Android Emulator WHPX + RTX/Vulkan launch command.
 pub fn build_gfxstream_avd_command(
     emulator_exe: &Path,
@@ -223,7 +223,6 @@ pub fn build_gfxstream_avd_command(
     let avd_home = valkyr_data_dir().join("avd");
     let flavor_tag = opts.flavor.sdk_tag();
     let base_avd = match opts.flavor {
-        ImageFlavor::Aosp => format!("valkyr_api{}", opts.api_level),
         ImageFlavor::PlayStore => format!("valkyr_api{}_playstore", opts.api_level),
     };
     let avd_name = if opts.instance_slot <= 1 {
@@ -236,7 +235,6 @@ pub fn build_gfxstream_avd_command(
     // Seamlessly migrate legacy `droidvm_api*` AVD folders so existing Play Store logins & games stay intact.
     if opts.instance_slot <= 1 && !avd_dir.exists() {
         let legacy_name = match opts.flavor {
-            ImageFlavor::Aosp => format!("droidvm_api{}", opts.api_level),
             ImageFlavor::PlayStore => format!("droidvm_api{}_playstore", opts.api_level),
         };
         let legacy_dir = avd_home.join(format!("{legacy_name}.avd"));
@@ -293,7 +291,6 @@ pub fn build_gfxstream_avd_command(
         (opts.width, opts.height)
     };
     let tag_display = match opts.flavor {
-        ImageFlavor::Aosp => "Default Android System Image",
         ImageFlavor::PlayStore => "Google Play",
     };
 

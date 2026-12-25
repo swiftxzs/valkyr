@@ -1,7 +1,7 @@
 //! Valkyr Native Rust Android Gaming Studio (`eframe`/`egui`).
 //!
 //! Powered by Google's official Android Emulator (WHPX + Vulkan 1.4 `gfxstream`):
-//! - Multi-version Android switcher (12L / 13 / 14 / 15 / 16 × Google Play + ARM64 or AOSP)
+//! - Multi-version Android switcher (11 / 12L / 13 / 14 / 15 / 16 · Google Play + ARM64)
 //! - Live Portrait / Landscape rotation (`F11` or 1-click button)
 //! - Automatic NVIDIA/dGPU high-performance preference + P-core priority + 120 Hz fixed perf mode
 //! - 3-mode live input bridge (`Joystick`, `External KB`, `Manual`), FPS Cursor-Lock (`~`),
@@ -293,17 +293,10 @@ impl ValkyrLauncher {
             .unwrap_or_else(|_| (KeymapProfile::preset("fps"), PathBuf::from("fps.cfg")));
 
         let mut selected_api = 34;
-        let mut selected_flavor = ImageFlavor::PlayStore;
-        for (api, flv) in [
-            (34, ImageFlavor::PlayStore),
-            (32, ImageFlavor::PlayStore),
-            (33, ImageFlavor::PlayStore),
-            (35, ImageFlavor::PlayStore),
-            (34, ImageFlavor::Aosp),
-        ] {
-            if find_installed_image_flavor(api, flv).is_some() {
+        let selected_flavor = ImageFlavor::PlayStore;
+        for api in [34, 30, 32, 33, 35, 36] {
+            if find_installed_image_flavor(api, ImageFlavor::PlayStore).is_some() {
                 selected_api = api;
-                selected_flavor = flv;
                 break;
             }
         }
@@ -374,17 +367,13 @@ impl ValkyrLauncher {
             match k.trim() {
                 "api" => {
                     if let Ok(a) = v.parse::<u32>()
-                        && (32..=36).contains(&a)
+                        && [30, 32, 33, 34, 35, 36].contains(&a)
                     {
                         self.selected_api = a;
                     }
                 }
                 "flavor" => {
-                    self.selected_flavor = if v == "aosp" {
-                        ImageFlavor::Aosp
-                    } else {
-                        ImageFlavor::PlayStore
-                    };
+                    self.selected_flavor = ImageFlavor::PlayStore;
                 }
                 "cpus" => {
                     if let Ok(c) = v.parse::<u32>()
@@ -456,7 +445,6 @@ impl ValkyrLauncher {
             ResolutionPreset::Fhd1080 => "1080",
         };
         let flv_slug = match self.selected_flavor {
-            ImageFlavor::Aosp => "aosp",
             ImageFlavor::PlayStore => "playstore",
         };
         let mode_slug = match self.input_mode {
@@ -927,6 +915,7 @@ impl ValkyrLauncher {
 
 fn api_to_android_ver(api: u32) -> &'static str {
     match api {
+        30 => "11",
         31 => "12",
         32 => "12L",
         33 => "13",
@@ -1687,6 +1676,7 @@ impl ValkyrLauncher {
                 ui,
                 &mut self.selected_api,
                 &[
+                    (30, "Android 11"),
                     (32, "Android 12L"),
                     (33, "Android 13"),
                     (34, "Android 14"),
@@ -1696,16 +1686,13 @@ impl ValkyrLauncher {
             ) {
                 self.save_settings();
             }
-            if segmented_control(
+            status_badge(
                 ui,
-                &mut self.selected_flavor,
-                &[
-                    (ImageFlavor::PlayStore, "Google Play + ARM64"),
-                    (ImageFlavor::Aosp, "AOSP"),
-                ],
-            ) {
-                self.save_settings();
-            }
+                "Google Play + ARM64 (libndk_translation)",
+                ACCENT,
+                ACCENT_TINT,
+                ACCENT,
+            );
         });
 
         ui.add_space(12.0);
@@ -2067,12 +2054,11 @@ impl ValkyrLauncher {
 
             let rows: &[(u32, ImageFlavor, &str)] = &[
                 (34, ImageFlavor::PlayStore, "Recommended for mobile games · Play Store + ARM64 + Vulkan 1.4"),
-                (32, ImageFlavor::PlayStore, "Ultra-light gaming profile · Android 12L + Play Store + ARM64"),
-                (33, ImageFlavor::PlayStore, "Lighter RAM footprint · Android 13 + Play Store + ARM64"),
+                (30, ImageFlavor::PlayStore, "Lowest RAM footprint · Android 11 + Play Store + ARM64 & 32-bit ARM"),
+                (32, ImageFlavor::PlayStore, "Ultra-light gaming profile · Android 12L + Play Store + ARM64 & 32-bit ARM"),
+                (33, ImageFlavor::PlayStore, "Balanced RAM footprint · Android 13 + Play Store + ARM64 & 32-bit ARM"),
                 (35, ImageFlavor::PlayStore, "Android 15 desktop windowing · Play Store + ARM64"),
-                (36, ImageFlavor::PlayStore, "Android 16 preview · Play Store + ARM64"),
-                (34, ImageFlavor::Aosp, "Clean zero-GMS AOSP 14 · 687 MiB"),
-                (32, ImageFlavor::Aosp, "Lightweight zero-GMS AOSP 12L · 637 MiB"),
+                (36, ImageFlavor::PlayStore, "Android 16 latest · Play Store + ARM64"),
             ];
 
             for (idx, &(api, flavor, desc)) in rows.iter().enumerate() {

@@ -9,7 +9,7 @@
 //!   `virgl`/`gfxstream`, `virtio-input`, `virtio-console`) + 16550A COM1 UART
 //! - Linux/Android GKI x86_64 `bzImage` loader + built-in 64-bit WHPX hardware demo
 //! - Interactive native Win32 + Direct3D 11 DXGI Flip-Model studio frontend
-//! - Official AOSP Android 14/15/16 `x86_64` image catalog/downloader + ADB integration
+//! - Official Google Play Store + ARM64 Android 11–16 `x86_64` image catalog/downloader + ADB integration
 
 mod acpi;
 mod adb;
@@ -47,11 +47,10 @@ fn print_help() {
            --launcher                  Explicitly open the Valkyr Launcher GUI\n\
            --demo-window               Open built-in WHPX + Direct3D 11 DXGI Flip-Model hardware demo\n\
            --probe                     Check WHPX, XApic, GPU/Vulkan/gfxstream, ADB, and Android images\n\
-           --list-android              Fetch official AOSP + Google Play Store (ARM64) x86_64 image catalog\n\
-           --download-android <32..36> Download & extract official Android 12–16 x86_64 image (add --playstore for Play Store + ARM64)\n\
-           --playstore                 Select Google Play Store + ARM64 libndk_translation image flavor\n\
+           --list-android              Fetch official Google Play Store + ARM64 (Android 11–16) x86_64 image catalog\n\
+           --download-android <30..36> Download & extract official Android 11–16 Google Play + ARM64 x86_64 image\n\
            --install-gpu-runtime       Download official Windows WHPX + gfxstream Vulkan/ANGLE 3D runtime\n\
-           --android <32..36>          Boot an installed Android 12–16 x86_64 image\n\
+           --android <30..36>          Boot an installed Android 11–16 Google Play + ARM64 x86_64 image\n\
            --gpu-3d                    Use full RTX/Vulkan gfxstream 3D Home Screen runtime (with --android)\n\
            --gaming                    Gaming preset: Play Store + ARM64, 4 GB RAM, 6 vCPUs, 120 FPS, 1600×900, keymapper ON\n\
            --debloat                   Optimize a running Android instance for gaming (disables ~30 bloat apps + 0x animations)\n\
@@ -112,12 +111,9 @@ fn run_probe() -> Result<(), String> {
         Some(b) => println!("External 3D VMM        : {:?} ({})", b.kind, b.path.display()),
         None => println!("External 3D VMM        : none (using built-in Rust WHPX VMM)"),
     }
-    for api in [31u32, 32, 33, 34, 35, 36] {
+    for api in [30u32, 32, 33, 34, 35, 36] {
         if let Some(img) = images::find_installed_image_flavor(api, images::ImageFlavor::PlayStore) {
             println!("Installed Android {api} PS: {}", img.dir.display());
-        }
-        if let Some(img) = images::find_installed_image_flavor(api, images::ImageFlavor::Aosp) {
-            println!("Installed Android {api}   : {}", img.dir.display());
         }
     }
     Ok(())
@@ -156,7 +152,6 @@ fn real_main() -> Result<(), String> {
     let mut install_gpu_rt = false;
     let mut force_gpu_3d = false;
     let mut force_pure_rust = false;
-    let mut playstore = false;
     let mut gaming = false;
     let mut cold_boot = false;
     let mut do_debloat = false;
@@ -187,7 +182,7 @@ fn real_main() -> Result<(), String> {
             "--list-android" => list_android = true,
             "--install-gpu-runtime" => install_gpu_rt = true,
             "--gpu-3d" => force_gpu_3d = true,
-            "--playstore" => playstore = true,
+            "--playstore" => {} // All Valkyr images are Google Play + ARM64
             "--cold-boot" => cold_boot = true,
             "--debloat" => do_debloat = true,
             "--restore-bloat" => do_restore_bloat = true,
@@ -198,7 +193,6 @@ fn real_main() -> Result<(), String> {
             "--gaming" => {
                 gaming = true;
                 force_gpu_3d = true;
-                playstore = true;
             }
             "--device" => {
                 let v = args
@@ -306,7 +300,7 @@ fn real_main() -> Result<(), String> {
     }
 
     if list_android {
-        println!("Official Google Play Store + ARM64 (libndk_translation) x86_64 Images:");
+        println!("Official Google Play Store + ARM64 (libndk_translation) x86_64 Images (Android 11–16):");
         for e in images::fetch_catalog(images::ImageFlavor::PlayStore)? {
             println!(
                 "  API {:<2} | {:<40} | {:>7.1} MiB | {}",
@@ -316,18 +310,8 @@ fn real_main() -> Result<(), String> {
                 e.zip_filename
             );
         }
-        println!("\nOfficial AOSP x86_64 System Images:");
-        for e in images::fetch_catalog(images::ImageFlavor::Aosp)? {
-            println!(
-                "  API {:<2} | {:<40} | {:>7.1} MiB | {}",
-                e.api_level,
-                e.display_name,
-                e.size_mib(),
-                e.zip_filename
-            );
-        }
         println!(
-            "\nRecommended for mobile gaming:\n  valkyr --download-android 34 --playstore\n  valkyr --android 34 --gaming"
+            "\nRecommended for mobile gaming:\n  valkyr --download-android 34\n  valkyr --android 34 --gaming"
         );
         return Ok(());
     }
@@ -342,11 +326,7 @@ fn real_main() -> Result<(), String> {
     }
 
     if let Some(api) = download_api {
-        let flavor = if playstore {
-            images::ImageFlavor::PlayStore
-        } else {
-            images::ImageFlavor::Aosp
-        };
+        let flavor = images::ImageFlavor::PlayStore;
         let installed = images::download_and_extract(api, flavor)?;
         println!(
             "Installed Android API {api} [{}]:\n  Kernel : {}\n  System : {}",
@@ -387,27 +367,12 @@ fn real_main() -> Result<(), String> {
     let mut mode_label = String::from("WHPX + DXGI Flip-Model");
 
     if let Some(api) = boot_api {
-        let (flavor, installed) = if playstore {
-            let img = images::find_installed_image_flavor(api, images::ImageFlavor::PlayStore)
-                .ok_or_else(|| {
-                    format!(
-                        "Android API {api} Play Store + ARM64 image is not downloaded yet.\nRun: valkyr --download-android {api} --playstore"
-                    )
-                })?;
-            (images::ImageFlavor::PlayStore, img)
-        } else if let Some(img) =
-            images::find_installed_image_flavor(api, images::ImageFlavor::PlayStore)
-        {
-            (images::ImageFlavor::PlayStore, img)
-        } else if let Some(img) =
-            images::find_installed_image_flavor(api, images::ImageFlavor::Aosp)
-        {
-            (images::ImageFlavor::Aosp, img)
-        } else {
-            return Err(format!(
-                "Android API {api} is not downloaded yet. Run: valkyr --download-android {api} --playstore"
-            ));
-        };
+        let flavor = images::ImageFlavor::PlayStore;
+        let installed = images::find_installed_image_flavor(api, flavor).ok_or_else(|| {
+            format!(
+                "Android API {api} Google Play + ARM64 image is not downloaded yet.\nRun: valkyr --download-android {api}"
+            )
+        })?;
 
         let use_external = if force_pure_rust {
             false
@@ -844,8 +809,15 @@ mod tests {
     }
 
     #[test]
-    fn aosp_manifest_parser_extracts_android_14_and_15_x86_64() {
+    fn playstore_manifest_parser_extracts_android_11_through_16_x86_64() {
         let sample = r#"
+        <remotePackage path="system-images;android-30;google_apis_playstore;x86_64">
+          <type-details><api-level>30</api-level><abi>x86_64</abi></type-details>
+          <display-name>Google Play Android 11 x86_64</display-name>
+          <archives>
+            <archive><complete><size>1200</size><url>x86_64-30_r10-windows.zip</url></complete><host-os>windows</host-os></archive>
+          </archives>
+        </remotePackage>
         <remotePackage path="system-images;android-32;google_apis_playstore;x86_64">
           <type-details><api-level>32</api-level><base-extension>true</base-extension><abi>x86_64</abi></type-details>
           <display-name>Google Play Android 12L x86_64</display-name>
@@ -858,27 +830,29 @@ mod tests {
           <type-details><api-level>33</api-level><abi>x86_64</abi></type-details>
           <archives><archive><complete><size>1600</size><url>x86_64-33_ext4.zip</url></complete></archive></archives>
         </remotePackage>
-        <remotePackage path="system-images;android-34;default;x86_64">
+        <remotePackage path="system-images;android-34;google_apis_playstore;x86_64">
           <type-details><api-level>34</api-level><abi>x86_64</abi></type-details>
-          <display-name>Intel x86_64 Atom System Image</display-name>
+          <display-name>Google Play Intel x86_64 Atom System Image</display-name>
           <archives><archive><complete>
             <size>1073741824</size>
             <checksum type="sha1">abc123</checksum>
             <url>x86_64-34_r14.zip</url>
           </complete></archive></archives>
         </remotePackage>
-        <remotePackage path="system-images;android-35;default;arm64-v8a">
+        <remotePackage path="system-images;android-35;google_apis_playstore;arm64-v8a">
           <type-details><api-level>35</api-level><abi>arm64-v8a</abi></type-details>
           <archives><archive><complete><size>999</size><url>arm64.zip</url></complete></archive></archives>
         </remotePackage>
         "#;
-        let list = images::parse_aosp_manifest(sample);
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].api_level, 32);
-        assert_eq!(list[0].zip_filename, "x86_64-32_r04-windows.zip");
-        assert_eq!(list[1].api_level, 34);
-        assert_eq!(list[1].zip_filename, "x86_64-34_r14.zip");
-        assert_eq!(list[1].size_bytes, 1_073_741_824);
+        let list = images::parse_playstore_manifest(sample);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].api_level, 30);
+        assert_eq!(list[0].zip_filename, "x86_64-30_r10-windows.zip");
+        assert_eq!(list[1].api_level, 32);
+        assert_eq!(list[1].zip_filename, "x86_64-32_r04-windows.zip");
+        assert_eq!(list[2].api_level, 34);
+        assert_eq!(list[2].zip_filename, "x86_64-34_r14.zip");
+        assert_eq!(list[2].size_bytes, 1_073_741_824);
     }
 
     #[test]

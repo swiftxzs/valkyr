@@ -1,5 +1,5 @@
-//! Official AOSP `x86_64` Android 14 (API 34) & Android 15 (API 35) system image
-//! catalog, WinHTTP downloader (zero extra crates), and local image extractor.
+//! Official Google Play Store + ARM64 (`libndk_translation`) Android 11–16 `x86_64`
+//! system image catalog, WinHTTP downloader (zero extra crates), and local extractor.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -17,8 +17,6 @@ use windows::Win32::Networking::WinHttp::{
 use windows_core::PCWSTR;
 
 const REPO_HOST: &str = "dl.google.com";
-const AOSP_BASE_PATH: &str = "/android/repository/sys-img/android/";
-const AOSP_MANIFEST_PATH: &str = "/android/repository/sys-img/android/sys-img2-3.xml";
 const PLAYSTORE_BASE_PATH: &str = "/android/repository/sys-img/google_apis_playstore/";
 const PLAYSTORE_MANIFEST_PATH: &str =
     "/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml";
@@ -27,42 +25,36 @@ const TOOLS_MANIFEST_PATH: &str = "/android/repository/repository2-3.xml";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFlavor {
-    Aosp,
     PlayStore,
 }
 
 impl ImageFlavor {
     pub fn repo_base_path(self) -> &'static str {
         match self {
-            Self::Aosp => AOSP_BASE_PATH,
             Self::PlayStore => PLAYSTORE_BASE_PATH,
         }
     }
 
     pub fn manifest_path(self) -> &'static str {
         match self {
-            Self::Aosp => AOSP_MANIFEST_PATH,
             Self::PlayStore => PLAYSTORE_MANIFEST_PATH,
         }
     }
 
     pub fn dir_slug(self) -> &'static str {
         match self {
-            Self::Aosp => "x86_64",
             Self::PlayStore => "playstore-x86_64",
         }
     }
 
     pub fn sdk_tag(self) -> &'static str {
         match self {
-            Self::Aosp => "default",
             Self::PlayStore => "google_apis_playstore",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Aosp => "AOSP",
             Self::PlayStore => "Google Play + ARM64",
         }
     }
@@ -369,20 +361,19 @@ pub fn find_installed_gpu_runtime() -> Option<PathBuf> {
 }
 
 /// Fetch and parse Google's official public `x86_64` system image manifest
-/// for Android 14–16 (either plain AOSP or Google Play Store + ARM64 `libndk_translation`).
+/// for Android 11–16 (Google Play Store + ARM64 `libndk_translation`).
 pub fn fetch_catalog(flavor: ImageFlavor) -> Result<Vec<AndroidImageEntry>, String> {
     let xml = winhttp_get_string(REPO_HOST, flavor.manifest_path())?;
     Ok(parse_manifest(&xml, flavor))
 }
 
-/// Backward-compatible AOSP manifest parser helper.
 #[cfg(test)]
-pub fn parse_aosp_manifest(xml: &str) -> Vec<AndroidImageEntry> {
-    parse_manifest(xml, ImageFlavor::Aosp)
+pub fn parse_playstore_manifest(xml: &str) -> Vec<AndroidImageEntry> {
+    parse_manifest(xml, ImageFlavor::PlayStore)
 }
 
-/// Parse `sys-img2-3.xml` remotePackage blocks for standard 4 KB `x86_64` Android 12–16 images
-/// (API 31–36), selecting the Windows-compatible archive when OS-specific archives exist.
+/// Parse `sys-img2-3.xml` remotePackage blocks for standard 4 KB `x86_64` Android 11–16 images
+/// (API 30–36), selecting the Windows-compatible archive when OS-specific archives exist.
 pub fn parse_manifest(xml: &str, flavor: ImageFlavor) -> Vec<AndroidImageEntry> {
     let mut results: Vec<AndroidImageEntry> = Vec::new();
     let mut cursor = xml;
@@ -407,7 +398,7 @@ pub fn parse_manifest(xml: &str, flavor: ImageFlavor) -> Vec<AndroidImageEntry> 
         let Ok(api_level) = api_str.parse::<u32>() else {
             continue;
         };
-        if !(31..=36).contains(&api_level) {
+        if !(30..=36).contains(&api_level) {
             continue;
         }
 
@@ -515,7 +506,7 @@ pub fn download_and_extract_with_progress<F: FnMut(u64, u64, &str)>(
         .find(|e| e.api_level == api_level)
         .ok_or_else(|| {
             format!(
-                "No official {} x86_64 image found for API {api_level} (try 34, 35, or 36)",
+                "No official {} x86_64 image found for API {api_level} (try 30, 32, 33, 34, 35, or 36)",
                 flavor.label()
             )
         })?;
@@ -614,10 +605,9 @@ pub fn find_installed_image_flavor(
     None
 }
 
-/// Locate an already-installed Android `x86_64` image (prefers Play Store if installed, else AOSP).
+/// Locate an already-installed Android `x86_64` Google Play + ARM64 image.
 pub fn find_installed_image(api_level: u32) -> Option<InstalledAndroidImage> {
     find_installed_image_flavor(api_level, ImageFlavor::PlayStore)
-        .or_else(|| find_installed_image_flavor(api_level, ImageFlavor::Aosp))
 }
 
 // --- Zero-dependency HTTPS WinHTTP Client ---
