@@ -1,46 +1,46 @@
 # Valkyr — Design System (`DESIGN.md`)
 
 ## Visual Direction (Operate Mode)
-**Precision Obsidian & Signal Emerald** — a calm, high-contrast native Windows dark workspace tuned for extended desktop operation. Every surface step is intentional, color carries semantic meaning, and zero decorative chrome competes with controls or system state.
+**Precision Carbon & Signal Emerald** — a calm, architectural native Windows dark workstation inspired by pro desktop tools (OrbStack, Linear, Raycast). Surface elevation is quiet and intentional, navigation uses slim 3px emerald edge indicators rather than heavy boxes, status chips appear only for actionable states (never pill-soup), and strictly one focal primary CTA anchors each view.
 
 ## Palette & Contrast Floor
 All body, label, and muted copy meets or exceeds **WCAG AA ≥ 4.5:1** contrast against its host surface. Secondary text on tinted banners is hue-tinted rather than neutral gray.
 
 | Token | RGB | Role |
 | --- | --- | --- |
-| `bg_app` | `#0B0E13` `(11, 14, 19)` | Primary canvas ground (cool obsidian) |
-| `bg_rail` | `#0E1218` `(14, 18, 24)` | Left navigation rail & bottom telemetry bar |
-| `bg_surface` | `#141922` `(20, 25, 34)` | Primary elevated section surfaces |
-| `bg_surface_2` | `#1B212D` `(27, 33, 45)` | Control tracks, secondary buttons, keycaps |
-| `bg_surface_hover` | `#232B3A` `(35, 43, 58)` | Interactive hover fill |
-| `bg_seg_active` | `#2A3446` `(42, 52, 70)` | Active segmented control thumb |
-| `bg_nav_active` | `#132222` `(19, 34, 34)` | Active sidebar destination tint |
-| `border_hairline` | `#222938` `(34, 41, 56)` | Structural dividers and card strokes |
-| `border_control` | `#323C4F` `(50, 60, 79)` | Interactive control borders |
-| `TEXT_PRIMARY` | `#F2F4F8` `(242, 244, 248)` | Primary headings, labels, active values |
-| `TEXT_SECONDARY` | `#AEB8CB` `(174, 184, 203)` | Form labels, descriptions, metadata |
-| `TEXT_MUTED` | `#8692A8` `(134, 146, 168)` | Captions, shortcuts, secondary notes (≥ 5.2:1 on surface) |
-| `ACCENT` | `#10B981` `(16, 185, 129)` | Primary CTA, ready status, active selection indicator |
-| `ACCENT_TINT` | `#0F2A22` `(15, 42, 34)` | Active badge/banner tinted surface |
-| `ACCENT_TEXT_SOFT` | `#BFEADB` `(191, 234, 219)` | Secondary copy on emerald-tinted surfaces |
-| `SEMANTIC_AMBER` | `#E8A630` `(232, 166, 48)` | In-progress, unsaved changes, pending restart |
-| `SEMANTIC_RED` | `#E5484D` `(229, 72, 77)` | Destructive actions (Stop, Delete) and errors |
+| `bg_app` | `#0A0C10` `(10, 12, 16)` | Primary workspace canvas (pure carbon) |
+| `bg_rail` | `#0D1016` `(13, 16, 22)` | Left navigation rail (`204px`, right-edge hairline only) |
+| `bg_roster` | `#0F131A` `(15, 19, 26)` | Master instance roster column (`272px`) |
+| `bg_footer` | `#0C0F14` `(12, 15, 20)` | Slim `36px` IDE-style status bar & console drawer |
+| `bg_surface` | `#12161F` `(18, 22, 31)` | Elevated surface panels & segmented control tracks |
+| `bg_surface_2` | `#181D28` `(24, 29, 40)` | Selected roster rows, secondary buttons |
+| `bg_surface_hover` | `#1F2634` `(31, 38, 52)` | Interactive hover fill |
+| `bg_seg_active` | `#2A3344` `(42, 51, 68)` | Active segmented control thumb (with 1px top specular line) |
+| `bg_nav_active` | `#141D22` `(20, 29, 34)` | Active sidebar destination fill + 3px emerald edge bar |
+| `border_hairline` | `#1E2431` `(30, 36, 49)` | Structural hairlines & section dividers |
+| `border_control` | `#2C3547` `(44, 53, 71)` | Secondary button & input strokes |
+| `TEXT_PRIMARY` | `#F4F6FA` `(244, 246, 250)` | Primary headings, labels, active values |
+| `TEXT_SECONDARY` | `#A8B2C5` `(168, 178, 197)` | Form labels, descriptions, metadata |
+| `TEXT_MUTED` | `#7A869C` `(122, 134, 156)` | Eyebrows, captions, shortcuts, secondary notes |
+| `ACCENT` | `#10B981` `(16, 185, 129)` | Single focal primary CTA, running status, active edge indicator |
+| `ACCENT_TINT` | `#0E261F` `(14, 38, 31)` | Active badge/banner tinted surface |
+| `ACCENT_TEXT_SOFT` | `#B8E8D7` `(184, 232, 215)` | Secondary copy on emerald-tinted surfaces |
+| `SEMANTIC_AMBER` | `#EBAA34` `(235, 170, 52)` | In-progress, unsaved changes, pending restart, unused storage |
+| `SEMANTIC_RED` | `#E5484D` `(229, 72, 77)` | Destructive actions (Stop, Delete, Remove Image) and errors |
 
 ## Typography
-- **UI Proportional**: `Segoe UI` (regular) & `Segoe UI Bold` (weight hierarchy, no faux gradients).
-- **Data / Paths / Telemetry**: `Consolas` monospace strictly for numeric telemetry, file paths, versions, console output, and keycap labels — never as decorative prose.
-- **Scale**: Page title `20px Bold` · Card heading `15–17px Bold` · Section label `13.5px Bold` · Body & control `12.5px` · Metadata / badges `11–11.5px`.
+- **UI Proportional**: `Segoe UI` (regular) & `Segoe UI Bold`.
+- **Data / Paths / Telemetry**: `Consolas` monospace strictly for numeric specs, versions, ports, file paths, and console output.
+- **Scale**: Page / hero title `20px Bold` · Section eyebrow `10.5px Bold UPPERCASE` · Row heading `13–14px Bold` · Body & control `12.5px` · Micro-telemetry `10–11px Mono`.
 
-## Layout, Density & Rhythm
-- **Window default**: `1180×780` (min `980×620`) so Instances, Configuration, Keymap Studio, and System Images breathe without awkward mid-card clipping.
-- **Left navigation rail**: fixed `220px`, brand header (`Valkyr` + `vX.Y.Z · Android Emulator`), 4 primary destinations (`Instances`, `Keymap Studio`, `Hardware & Engine`, `About`), bottom-pinned utilities (`Install APK...`, runtime readiness, GPU/Vulkan telemetry).
-- **No nested cards, no one-sided stripe borders, no numbered eyebrows (`01 / 02`), no glyph/emoji icons**.
-- **Consistent spacing rhythm**: `22px` outer horizontal margin, `14px` card padding, `12–14px` vertical separation between distinct cards, `8px` tight spacing inside control groups, more space above section subheadings than below.
+## Layout Architecture (Master–Detail Workstation)
+- **Window default**: `1180×780` (min `980×620`).
+- **Left navigation rail (`204px`)**: Valkyr crest + `vX.Y.Z`, 4 destinations (`Instances`, `Keymap Studio`, `Hardware`, `About`) with left 3px emerald indicator bars, bottom-pinned `Install APK...` + quiet hardware status.
+- **Instances Master–Detail Split**:
+  - **Roster (`272px`, independently scrollable)**: OS version tile + name + single concise spec line + 6px status dot + `+ New` header button + bottom-pinned `Storage & Images` entry showing exact GB usage and unused image count.
+  - **Detail Pane (`flex`, independently scrollable)**: Borderless architectural workspace — live vector **Device Orientation Silhouette** (`16:9` / `9:16` with resolution & Hz), single focal `Launch` CTA, and hairline-separated `COMPUTE & DISPLAY`, `INPUT & DEVICE SPOOFER`, and `INSTANCE & SYSTEM` sections (zero nested cards, zero dead empty void).
+- **Slim Status Bar Footer (`36px` collapsed / `214px` Console open)**: Single-line status dot, `Console` drawer toggle, truncated live activity text, and low-contrast shortcut legend.
 
-## Signature Move
-**Live Interactive 16:9 Touch Canvas** in Keymap Studio — direct-manipulation WASD joystick ring, mouse-look anchor, and draggable hotkey/skill-shot nodes with real-time alignment crosshairs and normalized coordinate readout.
-
-## Interactive & Edge-Case Rules
-- Strictly one primary CTA per surface; secondary actions use neutral fills; destructive actions use red only when immediately destructive.
-- Long file paths truncate gracefully with full-path hover tooltips (`truncate()` + `on_hover_text`).
-- Long transfers display percentage, MiB progress, live `MiB/s` speed, ETA, reconnect status, and a Cancel button that preserves partial progress for resume.
+## Signature Moves
+1. **Live Vector Device Orientation Silhouette** in the Instance Inspector — updates instantly between Landscape (`16:9`) and Portrait (`9:16`), showing active resolution, refresh rate, and emerald screen luminance when running.
+2. **Interactive Touch Canvas** in Keymap Studio — direct-manipulation WASD joystick ring, mouse-look anchor, and draggable hotkey/skill-shot nodes inside a titanium device bezel with real-time alignment crosshairs and normalized coordinate HUD.

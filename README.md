@@ -77,7 +77,7 @@
 - Vulkan-capable GPU (verified on **NVIDIA GeForce RTX 5070 Laptop GPU · Vulkan 1.4.357**)
 
 ### Quick start (Windows Installer or Portable)
-1. Download **[`Valkyr-0.5.2.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB per-user Windows installer — no UAC needed, adds Start Menu & Desktop shortcuts + `PATH`) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
+1. Download **[`Valkyr-0.5.3.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB per-user Windows installer — no UAC needed, adds Start Menu & Desktop shortcuts + `PATH`) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
 2. Open **Valkyr** from the Start Menu or Desktop shortcut (zero console window flash).
 3. Click **Install 3D Runtime** (one-time) and **Download** on **Android 14 · Google Play + ARM64** (recommended) or **Android 11 / 12L** (lowest RAM + 32-bit ARM support).
 4. Click **Launch Android** — use **Gaming Debloat** for smoother frame pacing, **Root (Magisk)** for 1-click Magisk v31.1 root + Zygisk + `resetprop` spoofing, or click **Console** in the footer to toggle live emulator logs.

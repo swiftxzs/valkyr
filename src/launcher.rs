@@ -52,66 +52,70 @@ use windows_core::BOOL;
 /// Embedded 64×64 RGBA Valkyr 3D Titanium Crest icon (zero runtime decoder overhead).
 const VALKYR_ICON_RGBA: &[u8] = include_bytes!("../assets/valkyr_64.rgba");
 
-// --- Design Tokens (Precision Obsidian & Signal Emerald · DESIGN.md) ---
+// --- Design Tokens (Precision Carbon & Signal Emerald · DESIGN.md) ---
 fn bg_app() -> Color32 {
-    Color32::from_rgb(11, 14, 19)
+    Color32::from_rgb(10, 12, 16)
 }
 
 fn bg_rail() -> Color32 {
-    Color32::from_rgb(14, 18, 24)
+    Color32::from_rgb(13, 16, 22)
+}
+
+fn bg_roster() -> Color32 {
+    Color32::from_rgb(15, 19, 26)
 }
 
 fn bg_footer() -> Color32 {
-    Color32::from_rgb(14, 18, 24)
+    Color32::from_rgb(12, 15, 20)
 }
 
 fn bg_surface() -> Color32 {
-    Color32::from_rgb(20, 25, 34)
+    Color32::from_rgb(18, 22, 31)
 }
 
 fn bg_surface_2() -> Color32 {
-    Color32::from_rgb(27, 33, 45)
+    Color32::from_rgb(24, 29, 40)
 }
 
 fn bg_surface_hover() -> Color32 {
-    Color32::from_rgb(35, 43, 58)
+    Color32::from_rgb(31, 38, 52)
 }
 
 fn bg_seg_active() -> Color32 {
-    Color32::from_rgb(42, 52, 70)
+    Color32::from_rgb(42, 51, 68)
 }
 
 fn bg_nav_active() -> Color32 {
-    Color32::from_rgb(19, 34, 34)
+    Color32::from_rgb(20, 29, 34)
 }
 
 fn border_hairline() -> Color32 {
-    Color32::from_rgb(34, 41, 56)
+    Color32::from_rgb(30, 36, 49)
 }
 
 fn border_control() -> Color32 {
-    Color32::from_rgb(50, 60, 79)
+    Color32::from_rgb(44, 53, 71)
 }
 
 fn border_seg_active() -> Color32 {
-    Color32::from_rgb(72, 86, 112)
+    Color32::from_rgb(68, 82, 108)
 }
 
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 244, 248);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(174, 184, 203);
-const TEXT_MUTED: Color32 = Color32::from_rgb(134, 146, 168);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 246, 250);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(168, 178, 197);
+const TEXT_MUTED: Color32 = Color32::from_rgb(122, 134, 156);
 
 const ACCENT: Color32 = Color32::from_rgb(16, 185, 129);
-const ACCENT_HOVER: Color32 = Color32::from_rgb(28, 204, 144);
-const ACCENT_TINT: Color32 = Color32::from_rgb(15, 42, 34);
-const ACCENT_BORDER: Color32 = Color32::from_rgb(26, 98, 74);
-const ACCENT_TEXT_SOFT: Color32 = Color32::from_rgb(191, 234, 219);
+const ACCENT_HOVER: Color32 = Color32::from_rgb(26, 204, 144);
+const ACCENT_TINT: Color32 = Color32::from_rgb(14, 38, 31);
+const ACCENT_BORDER: Color32 = Color32::from_rgb(24, 92, 69);
+const ACCENT_TEXT_SOFT: Color32 = Color32::from_rgb(184, 232, 215);
 
-const SEMANTIC_AMBER: Color32 = Color32::from_rgb(232, 166, 48);
-const SEMANTIC_AMBER_TINT: Color32 = Color32::from_rgb(44, 34, 18);
+const SEMANTIC_AMBER: Color32 = Color32::from_rgb(235, 170, 52);
+const SEMANTIC_AMBER_TINT: Color32 = Color32::from_rgb(42, 32, 16);
 const SEMANTIC_RED: Color32 = Color32::from_rgb(229, 72, 77);
-const SEMANTIC_RED_HOVER: Color32 = Color32::from_rgb(242, 90, 95);
-const SEMANTIC_RED_TINT: Color32 = Color32::from_rgb(48, 22, 24);
+const SEMANTIC_RED_HOVER: Color32 = Color32::from_rgb(242, 92, 97);
+const SEMANTIC_RED_TINT: Color32 = Color32::from_rgb(46, 20, 23);
 
 fn bold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
@@ -131,6 +135,13 @@ enum NavTab {
     Keymaps,
     Hardware,
     About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstancePane {
+    Inspector(u32),
+    CreateNew,
+    Storage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +192,16 @@ impl ResolutionPreset {
         };
         if landscape { (w, h) } else { (h, w) }
     }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Hd720 => "720p",
+            Self::Hd900 => "900p",
+            Self::Fhd1080 => "1080p",
+            Self::Qhd1440 => "1440p",
+            Self::Uhd4k => "4K",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +227,7 @@ enum IconKind {
     Info,
     Plus,
     Trash,
+    Drive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -671,16 +693,13 @@ impl HardwareSnapshot {
 
 struct ValkyrLauncher {
     tab: NavTab,
-    // Persistent user-created Android instances (Multi-Instance Manager)
+    // Persistent user-created Android instances (Master-Detail Multi-Instance Manager)
     saved_instances: Vec<SavedInstance>,
-    expanded_instance_id: Option<u32>,
-    show_new_instance: bool,
+    instance_pane: InstancePane,
     new_inst_name: String,
     new_inst_api: u32,
     new_inst_flavor: ImageFlavor,
     confirm_delete_instance: Option<u32>,
-    // Unused downloaded images storage cleanup panel
-    show_storage_panel: bool,
     confirm_remove_image: Option<(u32, ImageFlavor)>,
     // Default template settings (loaded from legacy settings.cfg for newly created instances)
     default_cpus: u32,
@@ -743,13 +762,11 @@ impl ValkyrLauncher {
         let mut app = Self {
             tab: NavTab::Instances,
             saved_instances: Vec::new(),
-            expanded_instance_id: None,
-            show_new_instance: false,
+            instance_pane: InstancePane::CreateNew,
             new_inst_name: String::new(),
             new_inst_api: 34,
             new_inst_flavor: ImageFlavor::GoogleApis,
             confirm_delete_instance: None,
-            show_storage_panel: false,
             confirm_remove_image: None,
             default_cpus: 6,
             default_ram_gb: 4,
@@ -892,7 +909,9 @@ impl ValkyrLauncher {
         if let Ok(txt) = std::fs::read_to_string(&p) {
             let parsed = parse_instances(&txt);
             if !parsed.is_empty() {
+                let first_id = parsed[0].id;
                 self.saved_instances = parsed;
+                self.instance_pane = InstancePane::Inspector(first_id);
                 return;
             }
         }
@@ -943,7 +962,9 @@ impl ValkyrLauncher {
                 hud_overlay: self.default_hud_overlay,
             });
         }
+        let first_id = seeded[0].id;
         self.saved_instances = seeded;
+        self.instance_pane = InstancePane::Inspector(first_id);
         self.save_instances();
     }
 
@@ -1020,7 +1041,7 @@ impl ValkyrLauncher {
     }
 
     fn primary_instance(&self) -> Option<&SavedInstance> {
-        if let Some(id) = self.expanded_instance_id
+        if let InstancePane::Inspector(id) = self.instance_pane
             && let Some(inst) = self.saved_instances.iter().find(|i| i.id == id)
         {
             return Some(inst);
@@ -1117,8 +1138,7 @@ impl ValkyrLauncher {
             keymap_choice,
             hud_overlay,
         });
-        self.expanded_instance_id = Some(id);
-        self.show_new_instance = false;
+        self.instance_pane = InstancePane::Inspector(id);
         self.new_inst_name.clear();
         self.save_instances();
         self.log(format!(
@@ -1148,7 +1168,7 @@ impl ValkyrLauncher {
         copy.avd_slot = avd_slot;
         copy.name = name.clone();
         self.saved_instances.push(copy);
-        self.expanded_instance_id = Some(id);
+        self.instance_pane = InstancePane::Inspector(id);
         self.save_instances();
         self.log(format!("Created instance '{name}' (isolated AVD slot #{avd_slot})."));
     }
@@ -1162,9 +1182,6 @@ impl ValkyrLauncher {
             return;
         };
         let removed = self.saved_instances.remove(pos);
-        if self.expanded_instance_id == Some(saved_id) {
-            self.expanded_instance_id = None;
-        }
         self.confirm_delete_instance = None;
         self.save_instances();
         match remove_avd_files(&removed.avd_name()) {
@@ -1181,12 +1198,19 @@ impl ValkyrLauncher {
             }
             Err(e) => self.log(format!("Removed instance '{}', warning: {e}", removed.name)),
         }
-        // If that was the last instance using its base image, show the Storage cleanup panel so
-        // the user can remove the now-unused OS image with 1 click if desired.
+        // If that was the last instance using its base image, jump straight to Storage cleanup;
+        // otherwise select the nearest surviving instance (or CreateNew if none left).
         if self.image_usage_count(removed.api_level, removed.flavor) == 0
             && self.inv_cache.is_installed(removed.api_level, removed.flavor)
         {
-            self.show_storage_panel = true;
+            self.instance_pane = InstancePane::Storage;
+        } else if let Some(next) = self
+            .saved_instances
+            .get(pos.min(self.saved_instances.len().saturating_sub(1)))
+        {
+            self.instance_pane = InstancePane::Inspector(next.id);
+        } else {
+            self.instance_pane = InstancePane::CreateNew;
         }
     }
 
@@ -2092,7 +2116,102 @@ fn surface_card() -> Frame {
         .fill(bg_surface())
         .stroke(Stroke::new(1.0_f32, border_hairline()))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(16))
+}
+
+fn section_eyebrow(ui: &mut egui::Ui, label: &str) {
+    ui.label(
+        RichText::new(label)
+            .font(bold_font(10.5))
+            .color(TEXT_MUTED),
+    );
+}
+
+/// Crisp vector device orientation silhouette showing Landscape (16:9) vs Portrait (9:16),
+/// active resolution preset, and subtle emerald screen glow while running.
+fn draw_device_preview(
+    ui: &mut egui::Ui,
+    landscape: bool,
+    running: bool,
+    res_tag: &str,
+    fps: u32,
+) {
+    let slot = Vec2::new(72.0, 48.0);
+    let (slot_rect, _) = ui.allocate_exact_size(slot, Sense::hover());
+    let p = ui.painter();
+    let frame_size = if landscape {
+        Vec2::new(66.0, 40.0)
+    } else {
+        Vec2::new(30.0, 48.0)
+    };
+    let bezel = Rect::from_center_size(slot_rect.center(), frame_size);
+    let screen = bezel.shrink(3.0);
+
+    // Subtle ambient glow behind running device
+    if running {
+        p.rect_filled(
+            bezel.expand(2.5),
+            9.0,
+            Color32::from_rgba_unmultiplied(16, 185, 129, 26),
+        );
+    }
+
+    // Titanium device shell
+    p.rect_filled(bezel, 7.0, bg_surface_2());
+    p.rect_stroke(
+        bezel,
+        7.0,
+        Stroke::new(1.2_f32, if running { ACCENT } else { border_seg_active() }),
+        egui::StrokeKind::Inside,
+    );
+
+    // Inner display glass
+    let screen_fill = if running {
+        Color32::from_rgb(13, 33, 28)
+    } else {
+        bg_app()
+    };
+    p.rect_filled(screen, 4.5, screen_fill);
+    if running {
+        p.line_segment(
+            [
+                Pos2::new(screen.left() + 5.0, screen.top() + 1.0),
+                Pos2::new(screen.right() - 5.0, screen.top() + 1.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 120)),
+        );
+    }
+
+    // Crisp micro-telemetry inside display silhouette
+    let (top_lbl, bot_lbl) = if landscape {
+        (res_tag.to_string(), format!("{fps}Hz"))
+    } else {
+        (res_tag.to_string(), String::new())
+    };
+    if bot_lbl.is_empty() {
+        p.text(
+            screen.center(),
+            egui::Align2::CENTER_CENTER,
+            top_lbl,
+            mono_font(8.0),
+            if running { ACCENT_TEXT_SOFT } else { TEXT_MUTED },
+        );
+    } else {
+        p.text(
+            Pos2::new(screen.center().x, screen.center().y - 5.0),
+            egui::Align2::CENTER_CENTER,
+            top_lbl,
+            mono_font(9.5),
+            if running { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        );
+        p.text(
+            Pos2::new(screen.center().x, screen.center().y + 6.5),
+            egui::Align2::CENTER_CENTER,
+            bot_lbl,
+            mono_font(8.5),
+            if running { ACCENT } else { TEXT_MUTED },
+        );
+    }
 }
 
 fn hairline(ui: &mut egui::Ui) {
@@ -2314,6 +2433,18 @@ fn draw_icon(painter: &egui::Painter, center: Pos2, size: f32, kind: IconKind, c
                 st,
             );
         }
+        IconKind::Drive => {
+            let body = Rect::from_center_size(center, Vec2::new(r * 1.65, r * 1.2));
+            painter.rect_stroke(body, 2.0, st, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    Pos2::new(body.left() + 1.5, center.y + r * 0.12),
+                    Pos2::new(body.right() - 1.5, center.y + r * 0.12),
+                ],
+                st,
+            );
+            painter.circle_filled(Pos2::new(body.right() - 3.8, center.y + r * 0.36), 1.1, color);
+        }
     }
 }
 
@@ -2329,17 +2460,6 @@ fn status_badge(ui: &mut egui::Ui, text: &str, dot_color: Color32, bg: Color32, 
                 ui.painter().circle_filled(dot_rect.center(), 3.0, dot_color);
                 ui.label(RichText::new(text).font(bold_font(11.0)).color(fg));
             });
-        });
-}
-
-fn keycap(ui: &mut egui::Ui, label: &str) {
-    Frame::NONE
-        .fill(bg_surface_2())
-        .stroke(Stroke::new(1.0_f32, border_control()))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).font(mono_font(10.5)).color(TEXT_PRIMARY));
         });
 }
 
@@ -2373,14 +2493,14 @@ fn action_button_sized(
     fixed_width: Option<f32>,
 ) -> egui::Response {
     let font = match style {
-        BtnStyle::Primary | BtnStyle::Danger => bold_font(13.0),
+        BtnStyle::Primary | BtnStyle::Danger => bold_font(12.5),
         BtnStyle::Secondary | BtnStyle::Ghost => body_font(12.5),
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, TEXT_PRIMARY);
-    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
+    let icon_w = if icon.is_some() { 18.0 } else { 0.0 };
     let desired = Vec2::new(
-        fixed_width.unwrap_or_else(|| (galley.size().x + icon_w + 26.0).max(88.0)),
-        34.0,
+        fixed_width.unwrap_or_else(|| (galley.size().x + icon_w + 24.0).max(74.0)),
+        32.0,
     );
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(desired, sense);
@@ -2390,10 +2510,10 @@ fn action_button_sized(
     }
 
     let (bg, border, fg) = match (style, enabled, resp.hovered(), resp.is_pointer_button_down_on()) {
-        (BtnStyle::Primary, false, _, _) => (Color32::from_rgb(20, 62, 48), Color32::TRANSPARENT, Color32::from_rgb(100, 140, 126)),
-        (BtnStyle::Primary, true, _, true) => (Color32::from_rgb(12, 160, 112), Color32::TRANSPARENT, Color32::from_rgb(7, 16, 12)),
-        (BtnStyle::Primary, true, true, false) => (ACCENT_HOVER, Color32::TRANSPARENT, Color32::from_rgb(7, 16, 12)),
-        (BtnStyle::Primary, true, false, false) => (ACCENT, Color32::TRANSPARENT, Color32::from_rgb(7, 16, 12)),
+        (BtnStyle::Primary, false, _, _) => (Color32::from_rgb(18, 56, 44), Color32::TRANSPARENT, Color32::from_rgb(96, 136, 122)),
+        (BtnStyle::Primary, true, _, true) => (Color32::from_rgb(13, 158, 110), Color32::TRANSPARENT, Color32::from_rgb(6, 18, 14)),
+        (BtnStyle::Primary, true, true, false) => (ACCENT_HOVER, Color32::TRANSPARENT, Color32::from_rgb(6, 18, 14)),
+        (BtnStyle::Primary, true, false, false) => (ACCENT, Color32::TRANSPARENT, Color32::from_rgb(6, 18, 14)),
 
         (BtnStyle::Danger, false, _, _) => (SEMANTIC_RED_TINT, border_hairline(), TEXT_MUTED),
         (BtnStyle::Danger, true, true, _) => (SEMANTIC_RED_HOVER, Color32::TRANSPARENT, TEXT_PRIMARY),
@@ -2403,22 +2523,32 @@ fn action_button_sized(
         (BtnStyle::Secondary, true, true, _) => (bg_surface_hover(), border_seg_active(), TEXT_PRIMARY),
         (BtnStyle::Secondary, true, false, _) => (bg_surface_2(), border_control(), TEXT_PRIMARY),
 
-        (BtnStyle::Ghost, false, _, _) => (Color32::TRANSPARENT, border_hairline(), TEXT_MUTED),
-        (BtnStyle::Ghost, true, true, _) => (bg_surface_2(), border_control(), TEXT_PRIMARY),
-        (BtnStyle::Ghost, true, false, _) => (Color32::TRANSPARENT, border_hairline(), TEXT_SECONDARY),
+        (BtnStyle::Ghost, false, _, _) => (Color32::TRANSPARENT, Color32::TRANSPARENT, TEXT_MUTED),
+        (BtnStyle::Ghost, true, true, _) => (bg_surface_2(), border_hairline(), TEXT_PRIMARY),
+        (BtnStyle::Ghost, true, false, _) => (Color32::TRANSPARENT, Color32::TRANSPARENT, TEXT_SECONDARY),
     };
 
     let p = ui.painter();
     p.rect_filled(rect, 7.0, bg);
+    if style == BtnStyle::Primary && enabled {
+        // Subtle 1px top specular highlight for tactile depth
+        p.line_segment(
+            [
+                Pos2::new(rect.left() + 7.0, rect.top() + 0.5),
+                Pos2::new(rect.right() - 7.0, rect.top() + 0.5),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 58)),
+        );
+    }
     if border != Color32::TRANSPARENT {
         p.rect_stroke(rect, 7.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
     }
 
-    let content_w = galley.size().x + if icon.is_some() { 19.0 } else { 0.0 };
+    let content_w = galley.size().x + if icon.is_some() { 18.0 } else { 0.0 };
     let mut x = rect.center().x - content_w * 0.5;
     if let Some(ic) = icon {
-        draw_icon(p, Pos2::new(x + 6.5, rect.center().y), 12.5, ic, fg);
-        x += 19.0;
+        draw_icon(p, Pos2::new(x + 6.0, rect.center().y), 12.0, ic, fg);
+        x += 18.0;
     }
     p.galley(
         Pos2::new(x, rect.center().y - galley.size().y * 0.5),
@@ -2435,7 +2565,7 @@ fn segmented_control<T: Copy + PartialEq>(
 ) -> bool {
     let mut changed = false;
     Frame::NONE
-        .fill(bg_surface_2())
+        .fill(bg_surface())
         .stroke(Stroke::new(1.0_f32, border_hairline()))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::same(3))
@@ -2446,7 +2576,7 @@ fn segmented_control<T: Copy + PartialEq>(
                     let selected = *current == val;
                     let font = if selected { bold_font(12.0) } else { body_font(12.0) };
                     let galley = ui.painter().layout_no_wrap(lbl.to_string(), font, TEXT_PRIMARY);
-                    let size = Vec2::new(galley.size().x + 18.0, 26.0);
+                    let size = Vec2::new(galley.size().x + 16.0, 25.0);
                     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2459,6 +2589,13 @@ fn segmented_control<T: Copy + PartialEq>(
                             5.0,
                             Stroke::new(1.0_f32, border_seg_active()),
                             egui::StrokeKind::Inside,
+                        );
+                        p.line_segment(
+                            [
+                                Pos2::new(rect.left() + 5.0, rect.top() + 0.5),
+                                Pos2::new(rect.right() - 5.0, rect.top() + 0.5),
+                            ],
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
                         );
                     } else if resp.hovered() {
                         p.rect_filled(rect, 5.0, bg_surface_hover());
@@ -2493,7 +2630,7 @@ fn sidebar_nav_item(
     active: bool,
     dot_badge: bool,
 ) -> egui::Response {
-    let desired = Vec2::new(ui.available_width(), 36.0);
+    let desired = Vec2::new(ui.available_width(), 34.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2501,12 +2638,12 @@ fn sidebar_nav_item(
     let p = ui.painter();
     if active {
         p.rect_filled(rect, 7.0, bg_nav_active());
-        p.rect_stroke(
-            rect,
-            7.0,
-            Stroke::new(1.0_f32, ACCENT_BORDER),
-            egui::StrokeKind::Inside,
+        // Sleek 3px left accent indicator pill (no heavy green outline box!)
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.left() + 2.0, rect.top() + 7.0),
+            Pos2::new(rect.left() + 5.0, rect.bottom() - 7.0),
         );
+        p.rect_filled(bar, 2.0, ACCENT);
     } else if resp.hovered() {
         p.rect_filled(rect, 7.0, bg_surface());
     }
@@ -2514,16 +2651,16 @@ fn sidebar_nav_item(
     let icon_color = if active { ACCENT } else if resp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED };
     let text_color = if active || resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
 
-    draw_icon(p, Pos2::new(rect.left() + 18.0, rect.center().y), 13.5, icon, icon_color);
+    draw_icon(p, Pos2::new(rect.left() + 20.0, rect.center().y), 13.5, icon, icon_color);
     let font = if active { bold_font(13.0) } else { body_font(13.0) };
     let galley = p.layout_no_wrap(label.to_string(), font, text_color);
     p.galley(
-        Pos2::new(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5),
+        Pos2::new(rect.left() + 36.0, rect.center().y - galley.size().y * 0.5),
         galley,
         text_color,
     );
     if dot_badge {
-        p.circle_filled(Pos2::new(rect.right() - 14.0, rect.center().y), 3.8, ACCENT);
+        p.circle_filled(Pos2::new(rect.right() - 12.0, rect.center().y), 3.6, ACCENT);
     }
     resp
 }
@@ -2712,40 +2849,50 @@ impl eframe::App for ValkyrLauncher {
             }
         }
 
-        // --- Left Navigation Rail ---
+        // --- Left Navigation Rail (204px, single crisp right-edge hairline) ---
         egui::SidePanel::left("valkyr_rail")
             .resizable(false)
-            .exact_width(220.0)
+            .exact_width(204.0)
             .frame(
                 Frame::NONE
                     .fill(bg_rail())
-                    .stroke(Stroke::new(1.0_f32, border_hairline()))
-                    .inner_margin(Margin::same(16)),
+                    .inner_margin(Margin::symmetric(14, 16)),
             )
             .show(ctx, |ui| {
-                // Brand identity (Valkyr 3D Titanium Crest icon)
+                // Draw clean 1px right-edge divider (no boxy 4-sided outline)
+                let rail_rect = ui.max_rect().expand2(Vec2::new(14.0, 16.0));
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(rail_rect.right() - 0.5, rail_rect.top()),
+                        Pos2::new(rail_rect.right() - 0.5, rail_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, border_hairline()),
+                );
+
+                // Brand identity (Valkyr crest + crisp version tag)
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     if let Some(tex) = &self.logo_tex {
                         ui.add(
                             egui::Image::new(tex)
-                                .fit_to_exact_size(Vec2::splat(36.0))
+                                .fit_to_exact_size(Vec2::splat(34.0))
                                 .corner_radius(CornerRadius::same(8)),
                         );
                     } else {
-                        let (mark_rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        let (mark_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
                         draw_brand_mark(ui.painter(), mark_rect);
                     }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(
                             RichText::new("Valkyr")
-                                .font(bold_font(16.5))
+                                .font(bold_font(16.0))
                                 .color(TEXT_PRIMARY),
                         );
                         ui.label(
-                            RichText::new(format!("v{CURRENT_VERSION} · Android Emulator"))
-                                .font(body_font(11.0))
+                            RichText::new(format!("v{CURRENT_VERSION}"))
+                                .font(mono_font(10.5))
                                 .color(TEXT_MUTED),
                         );
                     });
@@ -2756,24 +2903,33 @@ impl eframe::App for ValkyrLauncher {
                 for (tab, icon, label, badge) in [
                     (NavTab::Instances, IconKind::Instances, "Instances", false),
                     (NavTab::Keymaps, IconKind::Keymap, "Keymap Studio", false),
-                    (NavTab::Hardware, IconKind::Hardware, "Hardware & Engine", false),
+                    (NavTab::Hardware, IconKind::Hardware, "Hardware", false),
                     (NavTab::About, IconKind::Info, "About", update_avail.is_some()),
                 ] {
                     if sidebar_nav_item(ui, icon, label, self.tab == tab, badge).clicked() {
                         self.tab = tab;
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                 }
 
-                // Bottom pinned utilities & hardware telemetry summary
+                // Bottom pinned utilities & quiet hardware readiness
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.add_space(2.0);
                     if self.hw.gpu_runtime_path.is_some() {
-                        status_badge(ui, "Google Emulator Ready", ACCENT, ACCENT_TINT, ACCENT);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (d, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                            ui.painter().circle_filled(d.center(), 3.0, ACCENT);
+                            ui.label(
+                                RichText::new("WHPX · Engine Ready")
+                                    .font(body_font(11.5))
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
                     } else if action_button_full(
                         ui,
                         Some(IconKind::Download),
-                        "Install Google Emulator",
+                        "Install Emulator",
                         BtnStyle::Primary,
                         !dl_active,
                     )
@@ -2782,7 +2938,27 @@ impl eframe::App for ValkyrLauncher {
                         self.start_install_gpu_runtime();
                     }
 
+                    ui.add_space(4.0);
+                    let gpu_meta = match self.hw.gpu.vulkan_version {
+                        Some((maj, min, _)) => format!(
+                            "{} · Vk {maj}.{min}",
+                            short_gpu_name(&self.hw.gpu.adapter_name)
+                        ),
+                        None => short_gpu_name(&self.hw.gpu.adapter_name),
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(gpu_meta)
+                                .font(mono_font(10.5))
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate(),
+                    );
+
                     ui.add_space(10.0);
+                    hairline(ui);
+                    ui.add_space(8.0);
+
                     if action_button_full(
                         ui,
                         Some(IconKind::Package),
@@ -2794,57 +2970,50 @@ impl eframe::App for ValkyrLauncher {
                     {
                         self.install_apk_dialog();
                     }
-
-                    ui.add_space(12.0);
-                    hairline(ui);
-                    ui.add_space(10.0);
-
-                    if let Some((maj, min, _)) = self.hw.gpu.vulkan_version {
-                        ui.label(
-                            RichText::new(format!("Vulkan {maj}.{min} · WHPX XApic"))
-                                .font(mono_font(11.0))
-                                .color(TEXT_MUTED),
-                        );
-                    }
-                    ui.label(
-                        RichText::new(short_gpu_name(&self.hw.gpu.adapter_name))
-                            .font(body_font(12.0))
-                            .color(TEXT_SECONDARY),
-                    );
                 });
             });
 
-        // --- Bottom Telemetry, Activity & Toggleable Emulator Console ---
+        // --- Slim IDE-Style Status Bar & Toggleable Console Drawer ---
         let console_lines = self.emu_console.lock().map(|g| g.len()).unwrap_or(0);
-        let footer_h = if self.show_console { 226.0 } else { 74.0 };
+        let footer_h = if self.show_console { 214.0 } else { 36.0 };
         egui::TopBottomPanel::bottom("valkyr_footer")
             .resizable(false)
             .exact_height(footer_h)
             .frame(
                 Frame::NONE
                     .fill(bg_footer())
-                    .stroke(Stroke::new(1.0_f32, border_hairline()))
-                    .inner_margin(Margin::symmetric(18, 8)),
+                    .inner_margin(Margin::symmetric(16, 7)),
             )
             .show(ctx, |ui| {
+                // Crisp top-edge hairline only
+                let frect = ui.max_rect().expand2(Vec2::new(16.0, 7.0));
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(frect.left(), frect.top() + 0.5),
+                        Pos2::new(frect.right(), frect.top() + 0.5),
+                    ],
+                    Stroke::new(1.0_f32, border_hairline()),
+                );
+
                 ui.horizontal(|ui| {
                     let (dot_col, state_txt) = if dl_active {
                         (SEMANTIC_AMBER, "Downloading")
                     } else if opt_active {
                         (SEMANTIC_AMBER, "Optimizing")
                     } else if !self.instances.is_empty() {
-                        (ACCENT, "Android Running")
+                        (ACCENT, "Running")
                     } else {
-                        (ACCENT, "Idle")
+                        (ACCENT, "Ready")
                     };
                     let (drect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                    ui.painter().circle_filled(drect.center(), 3.2, dot_col);
+                    ui.painter().circle_filled(drect.center(), 3.0, dot_col);
                     ui.label(
                         RichText::new(state_txt)
-                            .font(bold_font(11.5))
+                            .font(bold_font(11.0))
                             .color(TEXT_SECONDARY),
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
+
                     let con_lbl = if self.show_console {
                         "Hide Console".to_string()
                     } else if console_lines > 0 {
@@ -2858,10 +3027,10 @@ impl eframe::App for ValkyrLauncher {
                                 .font(mono_font(10.5))
                                 .color(if self.show_console { ACCENT } else { TEXT_SECONDARY }),
                         )
-                        .fill(if self.show_console { ACCENT_TINT } else { bg_surface_2() })
+                        .fill(if self.show_console { ACCENT_TINT } else { bg_surface() })
                         .stroke(Stroke::new(
                             1.0_f32,
-                            if self.show_console { ACCENT_BORDER } else { border_control() },
+                            if self.show_console { ACCENT_BORDER } else { border_hairline() },
                         ))
                         .corner_radius(CornerRadius::same(4)),
                     );
@@ -2902,32 +3071,38 @@ impl eframe::App for ValkyrLauncher {
                         {
                             g.clear();
                         }
+                    } else {
+                        // Single quiet latest activity line inline (truncated cleanly with hover)
+                        let latest = self
+                            .logs
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.last().cloned())
+                            .unwrap_or_default();
+                        if !latest.is_empty() {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&latest)
+                                        .font(body_font(11.0))
+                                        .color(TEXT_MUTED),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&latest);
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new("Rotate").font(body_font(11.0)).color(TEXT_MUTED));
-                        keycap(ui, "F11");
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("HUD").font(body_font(11.0)).color(TEXT_MUTED));
-                        keycap(ui, "F10");
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("FPS Lock").font(body_font(11.0)).color(TEXT_MUTED));
-                        keycap(ui, "~");
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Reload").font(body_font(11.0)).color(TEXT_MUTED));
-                        keycap(ui, "F9");
-                        ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Mode")
-                                .font(body_font(11.0))
+                            RichText::new("F8 Mode  ·  F9 Reload  ·  ~ Lock  ·  F10 HUD  ·  F11 Rotate")
+                                .font(mono_font(10.5))
                                 .color(TEXT_MUTED),
                         );
-                        keycap(ui, "F8");
                     });
                 });
-                ui.add_space(5.0);
                 if self.show_console {
+                    ui.add_space(6.0);
                     // Snapshot console lines and release mutex BEFORE laying out virtualized rows!
                     let snapshot: Vec<String> = self
                         .emu_console
@@ -2951,7 +3126,7 @@ impl eframe::App for ValkyrLauncher {
                                 egui::ScrollArea::vertical()
                                     .id_salt("emu_console_scroll")
                                     .stick_to_bottom(true)
-                                    .max_height(168.0)
+                                    .max_height(162.0)
                                     .show_rows(ui, 15.0, snapshot.len(), |ui, row_range| {
                                         for line in &snapshot[row_range] {
                                             ui.add(
@@ -2966,30 +3141,17 @@ impl eframe::App for ValkyrLauncher {
                                     });
                             }
                         });
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("footer_activity_scroll")
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            if let Ok(logs) = self.logs.lock() {
-                                for line in logs.iter().rev().take(2).rev() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(line)
-                                                .font(body_font(11.5))
-                                                .color(TEXT_SECONDARY),
-                                        )
-                                        .truncate(),
-                                    );
-                                }
-                            }
-                        });
                 }
             });
 
+        // --- Instances Master Roster Column (272px, shown only on Instances tab) ---
+        if self.tab == NavTab::Instances {
+            self.render_instance_roster(ctx);
+        }
+
         // --- Main Content Surface ---
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(bg_app()).inner_margin(Margin::symmetric(22, 16)))
+            .frame(Frame::NONE.fill(bg_app()).inner_margin(Margin::symmetric(26, 20)))
             .show(ctx, |ui| {
                 let dl_snap = {
                     let g = self.download.lock().unwrap();
@@ -3217,355 +3379,767 @@ impl eframe::App for ValkyrLauncher {
 }
 
 impl ValkyrLauncher {
-    fn render_instances_tab(&mut self, ui: &mut egui::Ui, dl_active: bool, opt_active: bool) {
-        let running_count = self.instances.iter().filter(|i| !i.is_stopping()).count();
-        let total_saved = self.saved_instances.len();
-        let root_active = self.root_busy.load(Ordering::Acquire);
+    fn render_instance_roster(&mut self, ctx: &egui::Context) {
+        let downloaded = self.inv_cache.installed_entries();
+        let total_bytes: u64 = downloaded.iter().map(|(_, _, sz)| *sz).sum();
+        let unused_count = downloaded
+            .iter()
+            .filter(|&&(api, flv, _)| self.image_usage_count(api, flv) == 0)
+            .count();
+        let creating = matches!(self.instance_pane, InstancePane::CreateNew);
+        let in_storage = matches!(self.instance_pane, InstancePane::Storage);
 
-        // --- Page Header: Unified Instances Title + Toggleable "+ New Instance" Button ---
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Android Instances")
-                    .font(bold_font(20.0))
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(8.0);
-            let count_lbl = if running_count > 0 {
-                format!(
-                    "{total_saved} {} · {running_count} Running",
-                    if total_saved == 1 { "Instance" } else { "Instances" }
-                )
-            } else {
-                format!(
-                    "{total_saved} {}",
-                    if total_saved == 1 { "Instance" } else { "Instances" }
-                )
-            };
-            status_badge(
-                ui,
-                &count_lbl,
-                if running_count > 0 { ACCENT } else { TEXT_MUTED },
-                if running_count > 0 { ACCENT_TINT } else { bg_surface_2() },
-                if running_count > 0 { ACCENT } else { TEXT_SECONDARY },
-            );
+        egui::SidePanel::left("valkyr_roster")
+            .resizable(false)
+            .exact_width(272.0)
+            .frame(
+                Frame::NONE
+                    .fill(bg_roster())
+                    .inner_margin(Margin::symmetric(12, 16)),
+            )
+            .show(ctx, |ui| {
+                // Single crisp right-edge divider
+                let panel_rect = ui.max_rect().expand2(Vec2::new(12.0, 16.0));
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(panel_rect.right() - 0.5, panel_rect.top()),
+                        Pos2::new(panel_rect.right() - 0.5, panel_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, border_hairline()),
+                );
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let btn_lbl = if self.show_new_instance {
-                    "Close"
-                } else {
-                    "New Instance"
-                };
-                if action_button(
-                    ui,
-                    if self.show_new_instance { None } else { Some(IconKind::Plus) },
-                    btn_lbl,
-                    if self.show_new_instance {
-                        BtnStyle::Secondary
-                    } else {
-                        BtnStyle::Primary
-                    },
-                    true,
-                )
-                .clicked()
-                {
-                    self.show_new_instance = !self.show_new_instance;
-                }
-            });
-        });
-        ui.add_space(12.0);
-
-        // --- Toggleable "+ New Instance" Creator Panel ---
-        if self.show_new_instance {
-            surface_card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                // Roster Header: INSTANCES + compact "+ New" toggle
                 ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    section_eyebrow(ui, "INSTANCES");
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Add New Instance")
-                            .font(bold_font(15.0))
-                            .color(TEXT_PRIMARY),
+                        RichText::new(format!("{}", self.saved_instances.len()))
+                            .font(mono_font(10.5))
+                            .color(TEXT_MUTED),
                     );
-                    ui.add_space(8.0);
-                    let img_ready = self
-                        .inv_cache
-                        .is_installed(self.new_inst_api, self.new_inst_flavor);
-                    if img_ready {
-                        status_badge(ui, "Image Ready · Instant", ACCENT, ACCENT_TINT, ACCENT);
-                    } else {
-                        status_badge(
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn = action_button_sized(
                             ui,
-                            "Will Download System Image",
-                            SEMANTIC_AMBER,
-                            SEMANTIC_AMBER_TINT,
-                            SEMANTIC_AMBER,
+                            Some(IconKind::Plus),
+                            "New",
+                            if creating {
+                                BtnStyle::Primary
+                            } else {
+                                BtnStyle::Secondary
+                            },
+                            true,
+                            Some(72.0),
                         );
-                    }
+                        if btn.clicked() {
+                            if creating {
+                                if let Some(first) = self.saved_instances.first() {
+                                    self.instance_pane = InstancePane::Inspector(first.id);
+                                }
+                            } else {
+                                self.instance_pane = InstancePane::CreateNew;
+                                self.confirm_delete_instance = None;
+                            }
+                        }
+                    });
                 });
+
                 ui.add_space(10.0);
 
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Name").font(body_font(12.5)).color(TEXT_SECONDARY));
-                    ui.add_space(6.0);
-                    let next_slot = self.next_avd_slot_for(self.new_inst_api, self.new_inst_flavor);
-                    let hint = SavedInstance::default_name(
-                        self.new_inst_api,
-                        self.new_inst_flavor,
-                        next_slot,
-                    );
-                    ui.add_sized(
-                        Vec2::new(240.0, 28.0),
-                        egui::TextEdit::singleline(&mut self.new_inst_name)
-                            .hint_text(&hint)
-                            .font(body_font(12.5)),
-                    );
-                });
-                ui.add_space(8.0);
+                // Bottom-pinned Storage & Images trigger (allocated first in bottom-up reserve, or fixed height below ScrollArea)
+                let avail_h = ui.available_height();
+                let list_h = (avail_h - 68.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("instance_roster_scroll")
+                    .max_height(list_h)
+                    .show(ui, |ui| {
+                        if self.saved_instances.is_empty() {
+                            ui.add_space(20.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("No instances yet")
+                                        .font(body_font(12.5))
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                        }
+                        let mut select_id: Option<u32> = None;
+                        for inst in &self.saved_instances {
+                            let selected = matches!(
+                                self.instance_pane,
+                                InstancePane::Inspector(id) if id == inst.id
+                            );
+                            let running = self
+                                .instances
+                                .iter()
+                                .find(|r| r.saved_id == inst.id)
+                                .map(|r| r.is_stopping());
+                            let installed = self.inv_cache.is_installed(inst.api_level, inst.flavor);
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    segmented_control(
-                        ui,
-                        &mut self.new_inst_api,
-                        &[
-                            (30, "Android 11"),
-                            (32, "Android 12L"),
-                            (33, "Android 13"),
-                            (34, "Android 14"),
-                            (35, "Android 15"),
-                            (36, "Android 16"),
-                        ],
-                    );
-                    segmented_control(
-                        ui,
-                        &mut self.new_inst_flavor,
-                        &[
-                            (ImageFlavor::PlayStore, "Google Play"),
-                            (ImageFlavor::GoogleApis, "Clean (No Play Store)"),
-                        ],
-                    );
-                });
-                ui.add_space(6.0);
-                let desc = match (self.new_inst_api, self.new_inst_flavor) {
-                    (30 | 32 | 33, ImageFlavor::GoogleApis) => {
-                        "Lighter clean ROM · No Play Store · ARM64 + 32-bit ARM · Vulkan 1.4 · adb root"
-                    }
-                    (_, ImageFlavor::GoogleApis) => {
-                        "Cleaner ROM · No Play Store · ARM64 (libndk_translation) · Vulkan 1.4 · adb root"
-                    }
-                    (30 | 32 | 33, ImageFlavor::PlayStore) => {
-                        "Lowest RAM footprint · Google Play Store + ARM64 & 32-bit ARM · Vulkan 1.4"
-                    }
-                    (_, ImageFlavor::PlayStore) => {
-                        "Google Play Store + ARM64 (libndk_translation) · Vulkan 1.4"
-                    }
-                };
-                ui.label(RichText::new(desc).font(body_font(11.5)).color(TEXT_MUTED));
-                ui.add_space(10.0);
+                            let desired = Vec2::new(ui.available_width(), 56.0);
+                            let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let p = ui.painter();
+                            if selected {
+                                p.rect_filled(rect, 8.0, bg_surface_2());
+                                let bar = Rect::from_min_max(
+                                    Pos2::new(rect.left() + 2.0, rect.top() + 10.0),
+                                    Pos2::new(rect.left() + 5.0, rect.bottom() - 10.0),
+                                );
+                                p.rect_filled(bar, 2.0, ACCENT);
+                            } else if resp.hovered() {
+                                p.rect_filled(rect, 8.0, bg_surface());
+                            }
 
-                let img_ready = self
-                    .inv_cache
-                    .is_installed(self.new_inst_api, self.new_inst_flavor);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let add_lbl = if img_ready {
-                        "Add Instance"
+                            // OS Version Square Tile ("11", "12L", "14", ...)
+                            let tile = Rect::from_min_size(
+                                Pos2::new(rect.left() + 12.0, rect.center().y - 16.0),
+                                Vec2::splat(32.0),
+                            );
+                            let (tile_bg, tile_border, tile_fg) = match running {
+                                Some(false) => (ACCENT_TINT, ACCENT_BORDER, ACCENT),
+                                Some(true) => (SEMANTIC_AMBER_TINT, SEMANTIC_AMBER, SEMANTIC_AMBER),
+                                None if installed => (bg_surface(), border_control(), TEXT_PRIMARY),
+                                None => (SEMANTIC_AMBER_TINT, Color32::from_rgb(92, 68, 26), SEMANTIC_AMBER),
+                            };
+                            p.rect_filled(tile, 7.0, tile_bg);
+                            p.rect_stroke(
+                                tile,
+                                7.0,
+                                Stroke::new(1.0_f32, tile_border),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.text(
+                                tile.center(),
+                                egui::Align2::CENTER_CENTER,
+                                api_to_android_ver(inst.api_level),
+                                mono_font(11.0),
+                                tile_fg,
+                            );
+
+                            // Title + concise subtitle (zero pill soup!)
+                            let text_x = tile.right() + 10.0;
+                            let max_text_w = (rect.right() - text_x - 22.0).max(40.0);
+                            let name_galley = p.layout(
+                                inst.name.clone(),
+                                if selected { bold_font(13.0) } else { body_font(13.0) },
+                                if selected || resp.hovered() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_SECONDARY
+                                },
+                                max_text_w,
+                            );
+                            p.galley(Pos2::new(text_x, rect.top() + 11.0), name_galley, TEXT_PRIMARY);
+
+                            let flv_short = match inst.flavor {
+                                ImageFlavor::PlayStore => "Play Store",
+                                ImageFlavor::GoogleApis => "Clean",
+                            };
+                            let sub = format!(
+                                "{flv_short} · {}c · {}GB · {}Hz",
+                                inst.cpus, inst.ram_gb, inst.fps
+                            );
+                            p.text(
+                                Pos2::new(text_x, rect.top() + 31.0),
+                                egui::Align2::LEFT_TOP,
+                                sub,
+                                mono_font(10.0),
+                                TEXT_MUTED,
+                            );
+
+                            // Quiet 6px status indicator dot on far right
+                            let dot_color = match running {
+                                Some(false) => ACCENT,
+                                Some(true) => SEMANTIC_AMBER,
+                                None if installed => Color32::from_rgb(58, 72, 92),
+                                None => SEMANTIC_AMBER,
+                            };
+                            p.circle_filled(Pos2::new(rect.right() - 12.0, rect.center().y), 3.2, dot_color);
+
+                            if resp.clicked() {
+                                select_id = Some(inst.id);
+                            }
+                            ui.add_space(3.0);
+                        }
+                        if let Some(id) = select_id {
+                            self.instance_pane = InstancePane::Inspector(id);
+                            self.confirm_delete_instance = None;
+                        }
+                    });
+
+                // Bottom-pinned Storage & Images manager trigger
+                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    let desired = Vec2::new(ui.available_width(), 48.0);
+                    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let p = ui.painter();
+                    if in_storage {
+                        p.rect_filled(rect, 8.0, bg_surface_2());
+                        let bar = Rect::from_min_max(
+                            Pos2::new(rect.left() + 2.0, rect.top() + 9.0),
+                            Pos2::new(rect.left() + 5.0, rect.bottom() - 9.0),
+                        );
+                        p.rect_filled(bar, 2.0, ACCENT);
+                    } else if resp.hovered() {
+                        p.rect_filled(rect, 8.0, bg_surface());
+                    }
+
+                    let icon_col = if in_storage {
+                        ACCENT
+                    } else if unused_count > 0 {
+                        SEMANTIC_AMBER
                     } else {
-                        "Add & Download Image"
+                        TEXT_MUTED
                     };
-                    if action_button(
-                        ui,
-                        Some(if img_ready { IconKind::Plus } else { IconKind::Download }),
-                        add_lbl,
-                        BtnStyle::Primary,
-                        img_ready || !dl_active,
-                    )
-                    .clicked()
-                    {
-                        let name = self.new_inst_name.clone();
-                        let api = self.new_inst_api;
-                        let flv = self.new_inst_flavor;
-                        self.create_instance(name, api, flv);
+                    draw_icon(
+                        p,
+                        Pos2::new(rect.left() + 20.0, rect.center().y),
+                        14.0,
+                        IconKind::Drive,
+                        icon_col,
+                    );
+                    p.text(
+                        Pos2::new(rect.left() + 36.0, rect.top() + 9.0),
+                        egui::Align2::LEFT_TOP,
+                        "Storage & Images",
+                        if in_storage { bold_font(12.5) } else { body_font(12.5) },
+                        if in_storage || resp.hovered() {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_SECONDARY
+                        },
+                    );
+                    let sub_txt = if unused_count > 0 {
+                        format!(
+                            "{} · {unused_count} unused",
+                            format_bytes_human(total_bytes)
+                        )
+                    } else {
+                        format!(
+                            "{} · {} {}",
+                            format_bytes_human(total_bytes),
+                            downloaded.len(),
+                            if downloaded.len() == 1 { "image" } else { "images" }
+                        )
+                    };
+                    p.text(
+                        Pos2::new(rect.left() + 36.0, rect.top() + 27.0),
+                        egui::Align2::LEFT_TOP,
+                        sub_txt,
+                        mono_font(10.0),
+                        if unused_count > 0 { SEMANTIC_AMBER } else { TEXT_MUTED },
+                    );
+                    if resp.clicked() {
+                        self.instance_pane = InstancePane::Storage;
+                        self.confirm_remove_image = None;
                     }
-                    if action_button(ui, None, "Cancel", BtnStyle::Ghost, true).clicked() {
-                        self.show_new_instance = false;
-                        self.new_inst_name.clear();
-                    }
+
+                    ui.add_space(6.0);
+                    hairline(ui);
                 });
             });
-            ui.add_space(12.0);
+    }
+
+    fn render_instances_tab(&mut self, ui: &mut egui::Ui, dl_active: bool, opt_active: bool) {
+        // Ensure `Inspector(id)` always points at a valid saved instance.
+        if let InstancePane::Inspector(id) = self.instance_pane
+            && !self.saved_instances.iter().any(|i| i.id == id)
+        {
+            self.instance_pane = self
+                .saved_instances
+                .first()
+                .map(|i| InstancePane::Inspector(i.id))
+                .unwrap_or(InstancePane::CreateNew);
         }
 
-        // --- Unified Instances List (Each Instance Is Independently Configurable & Toggleable) ---
-        let mut launch_req: Option<u32> = None;
-        let mut download_req: Option<(u32, ImageFlavor)> = None;
+        match self.instance_pane {
+            InstancePane::Inspector(id) => {
+                self.render_instance_inspector(ui, id, dl_active, opt_active);
+            }
+            InstancePane::CreateNew => {
+                self.render_create_instance_pane(ui, dl_active);
+            }
+            InstancePane::Storage => {
+                self.render_storage_pane(ui, dl_active);
+            }
+        }
+    }
+
+    fn render_instance_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        inst_id: u32,
+        dl_active: bool,
+        opt_active: bool,
+    ) {
+        let Some(idx) = self.saved_instances.iter().position(|i| i.id == inst_id) else {
+            return;
+        };
+
+        let root_active = self.root_busy.load(Ordering::Acquire);
+        let inst_api = self.saved_instances[idx].api_level;
+        let inst_flavor = self.saved_instances[idx].flavor;
+        let inst_name = self.saved_instances[idx].name.clone();
+        let inst_slot = self.saved_instances[idx].avd_slot;
+        let inst_land = self.saved_instances[idx].landscape;
+        let inst_res = self.saved_instances[idx].resolution;
+        let inst_fps = self.saved_instances[idx].fps;
+        let (w, h) = inst_res.dims(inst_land);
+
+        let running_info = self
+            .instances
+            .iter()
+            .find(|r| r.saved_id == inst_id)
+            .map(|r| (r.console_port, r.is_stopping()));
+        let is_running = matches!(running_info, Some((_, false)));
+        let is_installed = self.inv_cache.is_installed(inst_api, inst_flavor);
+        let root_state = self.inv_cache.root_status(inst_api, inst_flavor);
+        let is_confirming_del = self.confirm_delete_instance == Some(inst_id);
+
+        let mut launch_req = false;
+        let mut download_req = false;
         let mut stop_port_req: Option<u16> = None;
         let mut shell_port_req: Option<u16> = None;
         let mut debloat_req: Option<(bool, u16)> = None;
-        let mut clone_req: Option<u32> = None;
-        let mut delete_confirm_req: Option<u32> = None;
-        let mut rotate_req: Option<(u32, bool)> = None;
-        let mut magisk_root_req: Option<(u32, ImageFlavor)> = None;
-        let mut magisk_unroot_req: Option<(u32, ImageFlavor)> = None;
+        let mut clone_req = false;
+        let mut delete_confirm_req = false;
+        let mut rotate_req: Option<bool> = None;
+        let mut magisk_root_req = false;
+        let mut magisk_unroot_req = false;
         let mut any_inst_edited = false;
-        type LiveSyncCmd = (u32, Option<InputMode>, Option<bool>, Option<KeymapChoice>);
-        let mut live_sync_cmds: Vec<LiveSyncCmd> = Vec::new();
+        let mut live_mode_sync: Option<InputMode> = None;
+        let mut live_hud_sync: Option<bool> = None;
+        let mut live_km_sync: Option<KeymapChoice> = None;
 
-        surface_card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if self.saved_instances.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(
-                        RichText::new("No Android instances configured yet.")
-                            .font(bold_font(14.0))
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Click 'New Instance' above to add one or more Android 11–16 instances.")
-                            .font(body_font(12.0))
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(16.0);
-                });
-            }
+        // --- Architectural Hero Header (No Boxed Card, Crisp Device Preview + Single Focal CTA) ---
+        let hero_avail_w = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            draw_device_preview(ui, inst_land, is_running, inst_res.short_label(), inst_fps);
 
-            let count = self.saved_instances.len();
-            for idx in 0..count {
-                if idx > 0 {
-                    hairline(ui);
-                    ui.add_space(6.0);
-                }
-                let inst_id = self.saved_instances[idx].id;
-                let inst_api = self.saved_instances[idx].api_level;
-                let inst_flavor = self.saved_instances[idx].flavor;
-                let inst_name = self.saved_instances[idx].name.clone();
-                let inst_slot = self.saved_instances[idx].avd_slot;
-                let (w, h) = self.saved_instances[idx]
-                    .resolution
-                    .dims(self.saved_instances[idx].landscape);
-                let spec_line = format!(
-                    "{} vCPUs · {} GB · {}×{} · {} FPS · {} · {} ({})",
-                    self.saved_instances[idx].cpus,
-                    self.saved_instances[idx].ram_gb,
-                    w,
-                    h,
-                    self.saved_instances[idx].fps,
-                    self.saved_instances[idx].device_profile.short_label(),
-                    self.saved_instances[idx].input_mode.label(),
-                    self.saved_instances[idx].keymap_choice.label(),
-                );
-
-                let running_info = self
-                    .instances
-                    .iter()
-                    .find(|r| r.saved_id == inst_id)
-                    .map(|r| (r.console_port, r.is_stopping()));
-                let is_installed = self.inv_cache.is_installed(inst_api, inst_flavor);
-                let root_state = self.inv_cache.root_status(inst_api, inst_flavor);
-                let is_expanded = self.expanded_instance_id == Some(inst_id);
-                let is_confirming_del = self.confirm_delete_instance == Some(inst_id);
-
-                // Instance Summary Row
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let name_resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&inst_name)
-                                        .font(bold_font(14.5))
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .sense(Sense::click()),
-                            );
-                            if name_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            if name_resp.clicked() {
-                                self.expanded_instance_id =
-                                    if is_expanded { None } else { Some(inst_id) };
-                            }
-
-                            let os_tag = format!(
-                                "Android {} · {}",
-                                api_to_android_ver(inst_api),
-                                inst_flavor.short_label()
-                            );
-                            status_badge(
-                                ui,
-                                &os_tag,
-                                TEXT_MUTED,
-                                bg_surface_2(),
-                                TEXT_SECONDARY,
-                            );
-
-                            if let Some((port, stopping)) = running_info {
-                                if stopping {
-                                    status_badge(
-                                        ui,
-                                        "Stopping...",
-                                        SEMANTIC_AMBER,
-                                        SEMANTIC_AMBER_TINT,
-                                        SEMANTIC_AMBER,
-                                    );
-                                } else {
-                                    status_badge(
-                                        ui,
-                                        &format!("Running · emulator-{port}"),
-                                        ACCENT,
-                                        ACCENT_TINT,
-                                        ACCENT,
-                                    );
-                                }
-                            } else if is_installed {
-                                status_badge(ui, "Ready", ACCENT, ACCENT_TINT, ACCENT);
+            // Reserve space on the right for `+ Clone` + `Launch`/`Download` so long names/subtitles never overlap
+            let text_col_w = (hero_avail_w - 72.0 - 230.0).max(160.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(text_col_w, 48.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&inst_name)
+                                    .font(bold_font(20.0))
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        );
+                        if let Some((port, stopping)) = running_info {
+                            if stopping {
+                                status_badge(
+                                    ui,
+                                    "Stopping...",
+                                    SEMANTIC_AMBER,
+                                    SEMANTIC_AMBER_TINT,
+                                    SEMANTIC_AMBER,
+                                );
                             } else {
                                 status_badge(
                                     ui,
-                                    "Not Downloaded",
+                                    &format!("Running · :{port}"),
+                                    ACCENT,
+                                    ACCENT_TINT,
+                                    ACCENT,
+                                );
+                            }
+                        } else if !is_installed {
+                            status_badge(
+                                ui,
+                                "Not Downloaded",
+                                SEMANTIC_AMBER,
+                                SEMANTIC_AMBER_TINT,
+                                SEMANTIC_AMBER,
+                            );
+                        }
+                        match root_state {
+                            RootStatus::Rooted => {
+                                status_badge(
+                                    ui,
+                                    &format!("Magisk {}", magisk::MAGISK_VERSION),
+                                    ACCENT,
+                                    ACCENT_TINT,
+                                    ACCENT,
+                                );
+                            }
+                            RootStatus::PendingRestart => {
+                                status_badge(
+                                    ui,
+                                    "Magisk · Restart",
                                     SEMANTIC_AMBER,
                                     SEMANTIC_AMBER_TINT,
                                     SEMANTIC_AMBER,
                                 );
                             }
+                            RootStatus::Stock => {}
+                        }
+                    });
+                    let sub_meta = format!(
+                        "Android {}  ·  {}  ·  API {}  ·  Slot #{}",
+                        api_to_android_ver(inst_api),
+                        inst_flavor.label(),
+                        inst_api,
+                        inst_slot,
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&sub_meta)
+                                .font(body_font(12.0))
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(format!("{sub_meta}  ·  {w}×{h} @ {inst_fps} Hz"));
+                },
+            );
 
-                            match root_state {
-                                RootStatus::Rooted => {
-                                    status_badge(
-                                        ui,
-                                        &format!("Magisk {}", magisk::MAGISK_VERSION),
-                                        ACCENT,
-                                        ACCENT_TINT,
-                                        ACCENT,
-                                    );
-                                }
-                                RootStatus::PendingRestart => {
-                                    status_badge(
-                                        ui,
-                                        "Magisk · Restart",
-                                        SEMANTIC_AMBER,
-                                        SEMANTIC_AMBER_TINT,
-                                        SEMANTIC_AMBER,
-                                    );
-                                }
-                                RootStatus::Stock => {}
+            // Strictly ONE Primary CTA on the right
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some((port, stopping)) = running_info {
+                    if !stopping
+                        && action_button(ui, Some(IconKind::Stop), "Stop", BtnStyle::Danger, true)
+                            .clicked()
+                    {
+                        stop_port_req = Some(port);
+                    }
+                } else if is_installed {
+                    if action_button(ui, Some(IconKind::Play), "Launch", BtnStyle::Primary, true)
+                        .clicked()
+                    {
+                        launch_req = true;
+                    }
+                } else if action_button(
+                    ui,
+                    Some(IconKind::Download),
+                    "Download Image",
+                    BtnStyle::Primary,
+                    !dl_active,
+                )
+                .clicked()
+                {
+                    download_req = true;
+                }
+
+                if action_button(ui, Some(IconKind::Plus), "Clone", BtnStyle::Secondary, true)
+                    .clicked()
+                {
+                    clone_req = true;
+                }
+            });
+        });
+
+        // Live Session Controls (appear cleanly only while this instance is running)
+        if let Some((port, false)) = running_info {
+            ui.add_space(14.0);
+            Frame::NONE
+                .fill(ACCENT_TINT)
+                .stroke(Stroke::new(1.0_f32, ACCENT_BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new(format!("Live · emulator-{port}"))
+                                .font(mono_font(11.5))
+                                .color(ACCENT_TEXT_SOFT),
+                        );
+                        ui.add_space(4.0);
+                        if action_button(
+                            ui,
+                            Some(IconKind::Tune),
+                            if opt_active { "Optimizing..." } else { "Gaming Debloat" },
+                            BtnStyle::Secondary,
+                            !opt_active,
+                        )
+                        .clicked()
+                        {
+                            debloat_req = Some((true, port));
+                        }
+                        if action_button(
+                            ui,
+                            None,
+                            "Restore Apps",
+                            BtnStyle::Ghost,
+                            !opt_active,
+                        )
+                        .clicked()
+                        {
+                            debloat_req = Some((false, port));
+                        }
+                        if action_button(
+                            ui,
+                            Some(IconKind::Terminal),
+                            "ADB Shell",
+                            BtnStyle::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            shell_port_req = Some(port);
+                        }
+                        let rot_lbl = if inst_land { "Rotate Portrait" } else { "Rotate Landscape" };
+                        if action_button(ui, Some(IconKind::Reset), rot_lbl, BtnStyle::Ghost, true)
+                            .clicked()
+                        {
+                            rotate_req = Some(!inst_land);
+                        }
+                    });
+                });
+        }
+
+        ui.add_space(18.0);
+        hairline(ui);
+        ui.add_space(16.0);
+
+        let row_lbl = |ui: &mut egui::Ui, text: &str| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(92.0, 31.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new(text)
+                            .font(body_font(12.5))
+                            .color(TEXT_SECONDARY),
+                    );
+                },
+            );
+        };
+        let inline_lbl = |ui: &mut egui::Ui, text: &str| {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(text.to_string(), body_font(12.5), TEXT_SECONDARY);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x, 31.0), Sense::hover());
+            ui.painter().galley(
+                Pos2::new(rect.left(), rect.center().y - galley.size().y * 0.5),
+                galley,
+                TEXT_SECONDARY,
+            );
+        };
+
+        // --- Section 1: Compute & Display (Clean borderless workspace section — zero nested cards!) ---
+        {
+            let inst = &mut self.saved_instances[idx];
+            section_eyebrow(ui, "COMPUTE & DISPLAY");
+            ui.add_space(10.0);
+
+            egui::Grid::new(("inspector_compute", inst_id))
+                .num_columns(2)
+                .spacing([18.0, 10.0])
+                .show(ui, |ui| {
+                    row_lbl(ui, "CPU Cores");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 20.0;
+                        any_inst_edited |= segmented_control(
+                            ui,
+                            &mut inst.cpus,
+                            &[(2, "2"), (4, "4"), (6, "6"), (8, "8")],
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            inline_lbl(ui, "Memory");
+                            any_inst_edited |= segmented_control(
+                                ui,
+                                &mut inst.ram_gb,
+                                &[(2, "2 GB"), (4, "4 GB"), (6, "6 GB"), (8, "8 GB")],
+                            );
+                        });
+                    });
+                    ui.end_row();
+
+                    row_lbl(ui, "Resolution");
+                    any_inst_edited |= segmented_control(
+                        ui,
+                        &mut inst.resolution,
+                        &[
+                            (ResolutionPreset::Hd720, "720p"),
+                            (ResolutionPreset::Hd900, "900p"),
+                            (ResolutionPreset::Fhd1080, "1080p"),
+                            (ResolutionPreset::Qhd1440, "1440p"),
+                            (ResolutionPreset::Uhd4k, "4K"),
+                        ],
+                    );
+                    ui.end_row();
+
+                    row_lbl(ui, "Refresh Rate");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 20.0;
+                        any_inst_edited |= segmented_control(
+                            ui,
+                            &mut inst.fps,
+                            &[(60, "60"), (120, "120"), (165, "165"), (240, "240 FPS")],
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            inline_lbl(ui, "Orientation");
+                            if segmented_control(
+                                ui,
+                                &mut inst.landscape,
+                                &[(true, "Landscape"), (false, "Portrait")],
+                            ) {
+                                any_inst_edited = true;
+                                rotate_req = Some(inst.landscape);
                             }
                         });
-                        ui.label(
-                            RichText::new(spec_line)
-                                .font(mono_font(11.0))
-                                .color(TEXT_MUTED),
-                        );
                     });
+                    ui.end_row();
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                    row_lbl(ui, "Boot Mode");
+                    any_inst_edited |= segmented_control(
+                        ui,
+                        &mut inst.quick_boot,
+                        &[(true, "Quick-Boot (~4s)"), (false, "Cold Boot")],
+                    );
+                    ui.end_row();
+                });
+
+            ui.add_space(20.0);
+            hairline(ui);
+            ui.add_space(16.0);
+
+            // --- Section 2: Input & Device Identity ---
+            section_eyebrow(ui, "INPUT & DEVICE SPOOFER");
+            ui.add_space(10.0);
+
+            egui::Grid::new(("inspector_input", inst_id))
+                .num_columns(2)
+                .spacing([18.0, 10.0])
+                .show(ui, |ui| {
+                    row_lbl(ui, "Input Mode");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 20.0;
+                        if segmented_control(
+                            ui,
+                            &mut inst.input_mode,
+                            &[
+                                (InputMode::Joystick, "Joystick"),
+                                (InputMode::Manual, "Manual"),
+                                (InputMode::External, "External KB"),
+                            ],
+                        ) {
+                            any_inst_edited = true;
+                            live_mode_sync = Some(inst.input_mode);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            inline_lbl(ui, "In-Game HUD");
+                            if segmented_control(
+                                ui,
+                                &mut inst.hud_overlay,
+                                &[(true, "On (F10)"), (false, "Off")],
+                            ) {
+                                any_inst_edited = true;
+                                live_hud_sync = Some(inst.hud_overlay);
+                            }
+                        });
+                    });
+                    ui.end_row();
+
+                    row_lbl(ui, "Keymap");
+                    if segmented_control(
+                        ui,
+                        &mut inst.keymap_choice,
+                        &[
+                            (KeymapChoice::Fps, KeymapChoice::Fps.label()),
+                            (KeymapChoice::Moba, KeymapChoice::Moba.label()),
+                            (KeymapChoice::Action, KeymapChoice::Action.label()),
+                            (KeymapChoice::Runner, KeymapChoice::Runner.label()),
+                        ],
+                    ) {
+                        any_inst_edited = true;
+                        live_km_sync = Some(inst.keymap_choice);
+                    }
+                    ui.end_row();
+
+                    row_lbl(ui, "Phone Model");
+                    any_inst_edited |= segmented_control(
+                        ui,
+                        &mut inst.device_profile,
+                        &[
+                            (DeviceProfile::RogPhone8, "ROG 8"),
+                            (DeviceProfile::GalaxyS24Ultra, "S24U"),
+                            (DeviceProfile::RedMagic9Pro, "RedMagic"),
+                            (DeviceProfile::OnePlus12, "OP12"),
+                            (DeviceProfile::Pixel8Pro, "Pixel 8"),
+                        ],
+                    );
+                    ui.end_row();
+                });
+
+            ui.add_space(20.0);
+            hairline(ui);
+            ui.add_space(16.0);
+
+            // --- Section 3: Instance & System Maintenance (aligned to exact 92px + 18px grid!) ---
+            section_eyebrow(ui, "INSTANCE & SYSTEM");
+            ui.add_space(10.0);
+
+            egui::Grid::new(("inspector_system", inst_id))
+                .num_columns(2)
+                .spacing([18.0, 10.0])
+                .show(ui, |ui| {
+                    row_lbl(ui, "Name");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        if ui
+                            .add_sized(
+                                Vec2::new(200.0, 31.0),
+                                egui::TextEdit::singleline(&mut inst.name)
+                                    .margin(Margin::symmetric(10, 6))
+                                    .font(body_font(12.5)),
+                            )
+                            .changed()
+                        {
+                            any_inst_edited = true;
+                        }
+
+                        if is_installed {
+                            if root_state == RootStatus::Stock {
+                                if action_button(
+                                    ui,
+                                    Some(IconKind::Hardware),
+                                    if root_active { "Rooting..." } else { "Root (Magisk)" },
+                                    BtnStyle::Secondary,
+                                    !root_active && !dl_active,
+                                )
+                                .clicked()
+                                {
+                                    magisk_root_req = true;
+                                }
+                            } else if action_button(
+                                ui,
+                                Some(IconKind::Reset),
+                                if root_active { "Restoring..." } else { "Unroot" },
+                                BtnStyle::Secondary,
+                                !root_active && !dl_active,
+                            )
+                            .clicked()
+                            {
+                                magisk_unroot_req = true;
+                            }
+                        }
+
                         if action_button(
                             ui,
                             Some(IconKind::Trash),
-                            "Delete",
+                            "Delete Instance",
                             BtnStyle::Ghost,
                             running_info.is_none(),
                         )
@@ -3577,369 +4151,73 @@ impl ValkyrLauncher {
                                 Some(inst_id)
                             };
                         }
-                        if action_button(
-                            ui,
-                            Some(IconKind::Tune),
-                            if is_expanded { "Hide" } else { "Settings" },
-                            if is_expanded {
-                                BtnStyle::Secondary
-                            } else {
-                                BtnStyle::Ghost
-                            },
-                            true,
-                        )
-                        .clicked()
-                        {
-                            self.expanded_instance_id =
-                                if is_expanded { None } else { Some(inst_id) };
-                        }
+                    });
+                    ui.end_row();
+                });
+        }
 
-                        if let Some((port, stopping)) = running_info {
-                            if !stopping {
-                                if action_button(ui, Some(IconKind::Stop), "Stop", BtnStyle::Danger, true)
-                                    .clicked()
-                                {
-                                    stop_port_req = Some(port);
-                                }
-                                if action_button(ui, Some(IconKind::Terminal), "ADB", BtnStyle::Ghost, true).clicked() {
-                                    shell_port_req = Some(port);
-                                }
-                                if action_button(
-                                    ui,
-                                    None,
-                                    if opt_active { "Working..." } else { "Debloat" },
-                                    BtnStyle::Secondary,
-                                    !opt_active,
-                                )
-                                .clicked()
-                                {
-                                    debloat_req = Some((true, port));
-                                }
+        if is_confirming_del {
+            ui.add_space(12.0);
+            Frame::NONE
+                .fill(SEMANTIC_RED_TINT)
+                .stroke(Stroke::new(1.0_f32, SEMANTIC_RED))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Delete '{inst_name}' and wipe its AVD storage (slot #{inst_slot})?"
+                            ))
+                            .font(body_font(12.5))
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_button(ui, None, "Cancel", BtnStyle::Ghost, true).clicked() {
+                                self.confirm_delete_instance = None;
                             }
-                        } else if is_installed {
-                            if action_button(ui, Some(IconKind::Play), "Launch", BtnStyle::Primary, true)
-                                .clicked()
+                            if action_button(
+                                ui,
+                                Some(IconKind::Trash),
+                                "Confirm Delete",
+                                BtnStyle::Danger,
+                                true,
+                            )
+                            .clicked()
                             {
-                                launch_req = Some(inst_id);
+                                delete_confirm_req = true;
                             }
-                        } else if action_button(
-                            ui,
-                            Some(IconKind::Download),
-                            "Download",
-                            BtnStyle::Primary,
-                            !dl_active,
-                        )
-                        .clicked()
-                        {
-                            download_req = Some((inst_api, inst_flavor));
-                        }
+                        });
                     });
                 });
+        }
 
-                // Inline Delete Confirmation Bar
-                if is_confirming_del {
-                    ui.add_space(6.0);
-                    Frame::NONE
-                        .fill(SEMANTIC_RED_TINT)
-                        .stroke(Stroke::new(1.0_f32, SEMANTIC_RED))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 7))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Delete '{inst_name}' and its AVD storage (slot #{inst_slot})?"
-                                    ))
-                                    .font(body_font(12.0))
-                                    .color(TEXT_PRIMARY),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if action_button(ui, None, "Cancel", BtnStyle::Ghost, true)
-                                        .clicked()
-                                    {
-                                        self.confirm_delete_instance = None;
-                                    }
-                                    if action_button(
-                                        ui,
-                                        Some(IconKind::Trash),
-                                        "Confirm Delete",
-                                        BtnStyle::Danger,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        delete_confirm_req = Some(inst_id);
-                                    }
-                                });
-                            });
-                        });
-                }
-
-                // Inline Toggleable Per-Instance Settings Drawer
-                if is_expanded {
-                    ui.add_space(8.0);
-                    Frame::NONE
-                        .fill(bg_surface_2())
-                        .stroke(Stroke::new(1.0_f32, border_hairline()))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let inst = &mut self.saved_instances[idx];
-
-                            // Row 1: Editable Instance Name + Utility Actions
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                ui.label(
-                                    RichText::new("Name")
-                                        .font(body_font(12.0))
-                                        .color(TEXT_SECONDARY),
-                                );
-                                if ui
-                                    .add_sized(
-                                        Vec2::new(190.0, 26.0),
-                                        egui::TextEdit::singleline(&mut inst.name)
-                                            .font(body_font(12.5)),
-                                    )
-                                    .changed()
-                                {
-                                    any_inst_edited = true;
-                                }
-
-                                if action_button(ui, Some(IconKind::Plus), "Clone", BtnStyle::Secondary, true)
-                                    .clicked()
-                                {
-                                    clone_req = Some(inst_id);
-                                }
-                                let rot_lbl = if inst.landscape {
-                                    "Switch to Portrait"
-                                } else {
-                                    "Switch to Landscape"
-                                };
-                                if action_button(ui, Some(IconKind::Reset), rot_lbl, BtnStyle::Secondary, true)
-                                    .clicked()
-                                {
-                                    rotate_req = Some((inst_id, !inst.landscape));
-                                }
-                                if is_installed {
-                                    if root_state == RootStatus::Stock {
-                                        if action_button(
-                                            ui,
-                                            Some(IconKind::Hardware),
-                                            if root_active { "Rooting..." } else { "Root (Magisk)" },
-                                            BtnStyle::Secondary,
-                                            !root_active && !dl_active,
-                                        )
-                                        .clicked()
-                                        {
-                                            magisk_root_req = Some((inst_api, inst_flavor));
-                                        }
-                                    } else if action_button(
-                                        ui,
-                                        Some(IconKind::Reset),
-                                        if root_active { "Restoring..." } else { "Unroot" },
-                                        BtnStyle::Ghost,
-                                        !root_active && !dl_active,
-                                    )
-                                    .clicked()
-                                    {
-                                        magisk_unroot_req = Some((inst_api, inst_flavor));
-                                    }
-                                }
-                                if let Some((port, false)) = running_info
-                                    && action_button(
-                                        ui,
-                                        None,
-                                        "Restore Apps",
-                                        BtnStyle::Ghost,
-                                        !opt_active,
-                                    )
-                                    .clicked()
-                                {
-                                    debloat_req = Some((false, port));
-                                }
-                            });
-
-                            ui.add_space(10.0);
-                            hairline(ui);
-                            ui.add_space(10.0);
-
-                            let row_lbl = |ui: &mut egui::Ui, text: &str| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(88.0, 32.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(text)
-                                                .font(body_font(12.0))
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                    },
-                                );
-                            };
-
-                            egui::Grid::new(("inst_cfg_grid", inst_id))
-                                .num_columns(4)
-                                .spacing([16.0, 8.0])
-                                .show(ui, |ui| {
-                                    row_lbl(ui, "CPU Cores");
-                                    any_inst_edited |= segmented_control(
-                                        ui,
-                                        &mut inst.cpus,
-                                        &[(2, "2"), (4, "4"), (6, "6"), (8, "8")],
-                                    );
-
-                                    row_lbl(ui, "Memory");
-                                    any_inst_edited |= segmented_control(
-                                        ui,
-                                        &mut inst.ram_gb,
-                                        &[(2, "2 GB"), (4, "4 GB"), (6, "6 GB"), (8, "8 GB")],
-                                    );
-                                    ui.end_row();
-
-                                    row_lbl(ui, "Resolution");
-                                    any_inst_edited |= segmented_control(
-                                        ui,
-                                        &mut inst.resolution,
-                                        &[
-                                            (ResolutionPreset::Hd720, "720p"),
-                                            (ResolutionPreset::Hd900, "900p"),
-                                            (ResolutionPreset::Fhd1080, "1080p"),
-                                            (ResolutionPreset::Qhd1440, "1440p"),
-                                            (ResolutionPreset::Uhd4k, "4K"),
-                                        ],
-                                    );
-
-                                    row_lbl(ui, "Refresh Rate");
-                                    any_inst_edited |= segmented_control(
-                                        ui,
-                                        &mut inst.fps,
-                                        &[(60, "60"), (120, "120"), (165, "165"), (240, "240 FPS")],
-                                    );
-                                    ui.end_row();
-
-                                    row_lbl(ui, "Orientation");
-                                    if segmented_control(
-                                        ui,
-                                        &mut inst.landscape,
-                                        &[(true, "Landscape"), (false, "Portrait")],
-                                    ) {
-                                        any_inst_edited = true;
-                                        rotate_req = Some((inst_id, inst.landscape));
-                                    }
-
-                                    row_lbl(ui, "Boot Mode");
-                                    any_inst_edited |= segmented_control(
-                                        ui,
-                                        &mut inst.quick_boot,
-                                        &[(true, "Quick-Boot (~4s)"), (false, "Cold Boot")],
-                                    );
-                                    ui.end_row();
-
-                                    row_lbl(ui, "Input Mode");
-                                    if segmented_control(
-                                        ui,
-                                        &mut inst.input_mode,
-                                        &[
-                                            (InputMode::Joystick, "Joystick"),
-                                            (InputMode::Manual, "Manual"),
-                                            (InputMode::External, "External KB"),
-                                        ],
-                                    ) {
-                                        any_inst_edited = true;
-                                        live_sync_cmds.push((
-                                            inst_id,
-                                            Some(inst.input_mode),
-                                            None,
-                                            None,
-                                        ));
-                                    }
-
-                                    row_lbl(ui, "Keymap");
-                                    if segmented_control(
-                                        ui,
-                                        &mut inst.keymap_choice,
-                                        &[
-                                            (KeymapChoice::Fps, KeymapChoice::Fps.label()),
-                                            (KeymapChoice::Moba, KeymapChoice::Moba.label()),
-                                            (KeymapChoice::Action, KeymapChoice::Action.label()),
-                                            (KeymapChoice::Runner, KeymapChoice::Runner.label()),
-                                        ],
-                                    ) {
-                                        any_inst_edited = true;
-                                        live_sync_cmds.push((
-                                            inst_id,
-                                            None,
-                                            None,
-                                            Some(inst.keymap_choice),
-                                        ));
-                                    }
-                                    ui.end_row();
-
-                                    row_lbl(ui, "Phone Model");
-                                    any_inst_edited |= segmented_control(
-                                        ui,
-                                        &mut inst.device_profile,
-                                        &[
-                                            (DeviceProfile::RogPhone8, "ROG 8"),
-                                            (DeviceProfile::GalaxyS24Ultra, "S24U"),
-                                            (DeviceProfile::RedMagic9Pro, "RedMagic"),
-                                            (DeviceProfile::OnePlus12, "OP12"),
-                                            (DeviceProfile::Pixel8Pro, "Pixel 8"),
-                                        ],
-                                    );
-
-                                    row_lbl(ui, "In-Game HUD");
-                                    if segmented_control(
-                                        ui,
-                                        &mut inst.hud_overlay,
-                                        &[(true, "On (F10)"), (false, "Off")],
-                                    ) {
-                                        any_inst_edited = true;
-                                        live_sync_cmds.push((
-                                            inst_id,
-                                            None,
-                                            Some(inst.hud_overlay),
-                                            None,
-                                        ));
-                                    }
-                                    ui.end_row();
-                                });
-                        });
-                }
-                ui.add_space(6.0);
-            }
-        });
-
-        // Apply deferred instance actions cleanly outside borrow scope.
+        // Apply deferred actions cleanly outside borrow scope
         if any_inst_edited {
             self.save_instances();
         }
-        for (sid, mode_opt, hud_opt, km_opt) in live_sync_cmds {
-            if let Some(run) = self.instances.iter().find(|r| r.saved_id == sid) {
-                if let Some(m) = mode_opt {
-                    run.km_mode.store(m as u8, Ordering::Release);
-                    self.log(format!("'{}' input mode -> {}", run.name, m.label()));
-                }
-                if let Some(h) = hud_opt {
-                    run.km_hud.store(h, Ordering::Release);
-                }
-                if let Some(km) = km_opt
-                    && let Ok((prof, path)) = load_or_create_profile(km.slug())
-                    && let Ok(mut slot) = run.km_swap.lock()
-                {
-                    *slot = Some((prof, path));
-                    self.log(format!("'{}' keymap preset -> '{}'", run.name, km.label()));
-                }
+        if let Some(run) = self.instances.iter().find(|r| r.saved_id == inst_id) {
+            if let Some(m) = live_mode_sync {
+                run.km_mode.store(m as u8, Ordering::Release);
+                self.log(format!("'{}' input mode -> {}", run.name, m.label()));
+            }
+            if let Some(h) = live_hud_sync {
+                run.km_hud.store(h, Ordering::Release);
+            }
+            if let Some(km) = live_km_sync
+                && let Ok((prof, path)) = load_or_create_profile(km.slug())
+                && let Ok(mut slot) = run.km_swap.lock()
+            {
+                *slot = Some((prof, path));
+                self.log(format!("'{}' keymap preset -> '{}'", run.name, km.label()));
             }
         }
-        if let Some(id) = launch_req {
-            self.launch_instance(id);
+        if launch_req {
+            self.launch_instance(inst_id);
         }
-        if let Some((api, flv)) = download_req {
-            self.start_download_android(api, flv);
+        if download_req {
+            self.start_download_android(inst_api, inst_flavor);
         }
         if let Some(p) = stop_port_req {
             self.stop_instance_by_port(p);
@@ -3950,192 +4228,390 @@ impl ValkyrLauncher {
         if let Some((d, p)) = debloat_req {
             self.run_gaming_debloat(d, Some(p));
         }
-        if let Some(id) = clone_req {
-            self.clone_instance(id);
+        if clone_req {
+            self.clone_instance(inst_id);
         }
-        if let Some(id) = delete_confirm_req {
-            self.delete_instance(id);
+        if delete_confirm_req {
+            self.delete_instance(inst_id);
         }
-        if let Some((id, land)) = rotate_req {
-            self.rotate_instance(id, land);
+        if let Some(land) = rotate_req {
+            self.rotate_instance(inst_id, land);
         }
-        if let Some((api, flv)) = magisk_root_req {
-            self.start_magisk_root(api, flv);
+        if magisk_root_req {
+            self.start_magisk_root(inst_api, inst_flavor);
         }
-        if let Some((api, flv)) = magisk_unroot_req {
-            self.start_magisk_unroot(api, flv);
+        if magisk_unroot_req {
+            self.start_magisk_unroot(inst_api, inst_flavor);
         }
+    }
 
-        // --- Collapsible Downloaded Images & Unused ISO/Image Cleanup ---
-        let downloaded = self.inv_cache.installed_entries();
-        if !downloaded.is_empty() {
-            ui.add_space(12.0);
-            let total_bytes: u64 = downloaded.iter().map(|(_, _, sz)| *sz).sum();
-            let unused_items: Vec<(u32, ImageFlavor, u64)> = downloaded
-                .iter()
-                .copied()
-                .filter(|&(api, flv, _)| self.image_usage_count(api, flv) == 0)
-                .collect();
-            let unused_bytes: u64 = unused_items.iter().map(|(_, _, sz)| *sz).sum();
-            let mut remove_img_req: Option<(u32, ImageFlavor)> = None;
+    fn render_create_instance_pane(&mut self, ui: &mut egui::Ui, dl_active: bool) {
+        ui.label(
+            RichText::new("New Android Instance")
+                .font(bold_font(20.0))
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Choose an Android version and ROM flavor. Downloaded base images are shared across instances with isolated userdata.")
+                .font(body_font(12.5))
+                .color(TEXT_MUTED),
+        );
 
-            surface_card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Downloaded Android Images")
-                            .font(bold_font(13.5))
-                            .color(TEXT_PRIMARY),
+        ui.add_space(18.0);
+        section_eyebrow(ui, "ROM FLAVOR");
+        ui.add_space(8.0);
+
+        let flavors: &[(ImageFlavor, &str, &str)] = &[
+            (
+                ImageFlavor::PlayStore,
+                "Google Play + ARM64",
+                "Official Play Store, Google Services, and ARM64 game translation (libndk_translation).",
+            ),
+            (
+                ImageFlavor::GoogleApis,
+                "Clean · No Play Store + ARM64",
+                "Lighter google_apis userdebug ROM with ARM64 translation, Vulkan 1.4, and built-in adb root.",
+            ),
+        ];
+        ui.columns(2, |cols| {
+            for (i, &(flv, title, desc)) in flavors.iter().enumerate() {
+                let selected = self.new_inst_flavor == flv;
+                let desired = Vec2::new(cols[i].available_width(), 74.0);
+                let (rect, resp) = cols[i].allocate_exact_size(desired, Sense::click());
+                if resp.hovered() {
+                    cols[i].ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let p = cols[i].painter();
+                p.rect_filled(
+                    rect,
+                    9.0,
+                    if selected {
+                        bg_nav_active()
+                    } else if resp.hovered() {
+                        bg_surface_2()
+                    } else {
+                        bg_surface()
+                    },
+                );
+                p.rect_stroke(
+                    rect,
+                    9.0,
+                    Stroke::new(
+                        if selected { 1.3_f32 } else { 1.0_f32 },
+                        if selected { ACCENT_BORDER } else { border_hairline() },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                // Selection dot
+                let dot_c = Pos2::new(rect.left() + 18.0, rect.top() + 21.0);
+                if selected {
+                    p.circle_filled(dot_c, 4.5, ACCENT);
+                } else {
+                    p.circle_stroke(dot_c, 4.5, Stroke::new(1.2_f32, border_seg_active()));
+                }
+                p.text(
+                    Pos2::new(rect.left() + 31.0, rect.top() + 13.0),
+                    egui::Align2::LEFT_TOP,
+                    title,
+                    bold_font(13.0),
+                    TEXT_PRIMARY,
+                );
+                let g = p.layout(
+                    desc.into(),
+                    body_font(11.5),
+                    if selected { ACCENT_TEXT_SOFT } else { TEXT_MUTED },
+                    (rect.width() - 44.0).max(80.0),
+                );
+                p.galley(Pos2::new(rect.left() + 31.0, rect.top() + 34.0), g, TEXT_MUTED);
+                if resp.clicked() {
+                    self.new_inst_flavor = flv;
+                }
+            }
+        });
+
+        ui.add_space(18.0);
+        section_eyebrow(ui, "ANDROID VERSION");
+        ui.add_space(8.0);
+
+        let versions: &[(u32, &str, &str)] = &[
+            (30, "Android 11", "Lowest RAM · ARM64 + 32-bit ARM"),
+            (32, "Android 12L", "Ultra-light · ARM64 + 32-bit ARM"),
+            (33, "Android 13", "Balanced · ARM64 + 32-bit ARM"),
+            (34, "Android 14", "Recommended · Vulkan 1.4"),
+            (35, "Android 15", "Desktop windowing · ARM64"),
+            (36, "Android 16", "Latest release · ARM64"),
+        ];
+
+        for row in versions.chunks(3) {
+            ui.columns(3, |cols| {
+                for (i, &(api, title, note)) in row.iter().enumerate() {
+                    let selected = self.new_inst_api == api;
+                    let installed = self.inv_cache.is_installed(api, self.new_inst_flavor);
+                    let desired = Vec2::new(cols[i].available_width(), 64.0);
+                    let (rect, resp) = cols[i].allocate_exact_size(desired, Sense::click());
+                    if resp.hovered() {
+                        cols[i].ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let p = cols[i].painter();
+                    p.rect_filled(
+                        rect,
+                        8.0,
+                        if selected {
+                            bg_surface_2()
+                        } else if resp.hovered() {
+                            bg_surface()
+                        } else {
+                            bg_roster()
+                        },
                     );
-                    ui.add_space(6.0);
-                    status_badge(
-                        ui,
-                        &format!(
-                            "{} on disk · {}",
-                            downloaded.len(),
-                            format_bytes_human(total_bytes)
+                    p.rect_stroke(
+                        rect,
+                        8.0,
+                        Stroke::new(
+                            if selected { 1.3_f32 } else { 1.0_f32 },
+                            if selected { ACCENT } else { border_hairline() },
                         ),
-                        TEXT_MUTED,
-                        bg_surface_2(),
-                        TEXT_SECONDARY,
+                        egui::StrokeKind::Inside,
                     );
-                    if !unused_items.is_empty() {
-                        ui.add_space(4.0);
-                        status_badge(
-                            ui,
-                            &format!(
-                                "{} Unused · {}",
-                                unused_items.len(),
-                                format_bytes_human(unused_bytes)
-                            ),
-                            SEMANTIC_AMBER,
-                            SEMANTIC_AMBER_TINT,
-                            SEMANTIC_AMBER,
+                    p.text(
+                        Pos2::new(rect.left() + 12.0, rect.top() + 11.0),
+                        egui::Align2::LEFT_TOP,
+                        title,
+                        bold_font(13.0),
+                        TEXT_PRIMARY,
+                    );
+                    if installed {
+                        p.circle_filled(Pos2::new(rect.right() - 14.0, rect.top() + 18.0), 3.5, ACCENT);
+                    } else {
+                        p.text(
+                            Pos2::new(rect.right() - 10.0, rect.top() + 12.0),
+                            egui::Align2::RIGHT_TOP,
+                            format!("API {api}"),
+                            mono_font(10.0),
+                            TEXT_MUTED,
                         );
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let toggle_lbl = if self.show_storage_panel {
-                            "Hide"
-                        } else if !unused_items.is_empty() {
-                            "Clean Up"
-                        } else {
-                            "Manage"
-                        };
-                        if action_button(
-                            ui,
-                            None,
-                            toggle_lbl,
-                            if !unused_items.is_empty() && !self.show_storage_panel {
-                                BtnStyle::Secondary
-                            } else {
-                                BtnStyle::Ghost
-                            },
-                            true,
-                        )
-                        .clicked()
-                        {
-                            self.show_storage_panel = !self.show_storage_panel;
-                        }
-                    });
-                });
-
-                if self.show_storage_panel {
-                    ui.add_space(8.0);
-                    for (i, &(api, flv, sz)) in downloaded.iter().enumerate() {
-                        if i > 0 {
-                            hairline(ui);
-                        }
-                        ui.add_space(6.0);
-                        let used_by = self.image_usage_count(api, flv);
-                        let confirming = self.confirm_remove_image == Some((api, flv));
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Android {} (API {api}) · {}",
-                                            api_to_android_ver(api),
-                                            flv.short_label()
-                                        ))
-                                        .font(bold_font(12.5))
-                                        .color(TEXT_PRIMARY),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(format_bytes_human(sz))
-                                            .font(mono_font(11.5))
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                });
-                                let use_txt = if used_by > 0 {
-                                    format!(
-                                        "In use by {used_by} {} (delete instance first to remove)",
-                                        if used_by == 1 { "instance" } else { "instances" }
-                                    )
-                                } else {
-                                    "Unused — safe to remove and reclaim disk space".into()
-                                };
-                                ui.label(
-                                    RichText::new(use_txt)
-                                        .font(body_font(11.0))
-                                        .color(if used_by > 0 {
-                                            TEXT_MUTED
-                                        } else {
-                                            SEMANTIC_AMBER
-                                        }),
-                                );
-                            });
-
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if used_by == 0 {
-                                    if confirming {
-                                        if action_button(ui, None, "Cancel", BtnStyle::Ghost, true)
-                                            .clicked()
-                                        {
-                                            self.confirm_remove_image = None;
-                                        }
-                                        if action_button(
-                                            ui,
-                                            Some(IconKind::Trash),
-                                            "Confirm Remove",
-                                            BtnStyle::Danger,
-                                            !dl_active,
-                                        )
-                                        .clicked()
-                                        {
-                                            remove_img_req = Some((api, flv));
-                                        }
-                                    } else if action_button(
-                                        ui,
-                                        Some(IconKind::Trash),
-                                        "Remove Image",
-                                        BtnStyle::Danger,
-                                        !dl_active,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.confirm_remove_image = Some((api, flv));
-                                    }
-                                } else {
-                                    status_badge(
-                                        ui,
-                                        &format!("Used ({used_by})"),
-                                        ACCENT,
-                                        ACCENT_TINT,
-                                        ACCENT,
-                                    );
-                                }
-                            });
-                        });
-                        ui.add_space(6.0);
+                    p.text(
+                        Pos2::new(rect.left() + 12.0, rect.top() + 34.0),
+                        egui::Align2::LEFT_TOP,
+                        note,
+                        body_font(11.0),
+                        TEXT_MUTED,
+                    );
+                    if resp.clicked() {
+                        self.new_inst_api = api;
                     }
                 }
             });
+            ui.add_space(8.0);
+        }
 
-            if let Some((api, flv)) = remove_img_req {
-                self.remove_unused_image(api, flv);
+        ui.add_space(12.0);
+        hairline(ui);
+        ui.add_space(14.0);
+
+        let img_ready = self
+            .inv_cache
+            .is_installed(self.new_inst_api, self.new_inst_flavor);
+        let next_slot = self.next_avd_slot_for(self.new_inst_api, self.new_inst_flavor);
+        let hint = SavedInstance::default_name(self.new_inst_api, self.new_inst_flavor, next_slot);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.label(
+                RichText::new("Instance Name")
+                    .font(body_font(12.5))
+                    .color(TEXT_SECONDARY),
+            );
+            ui.add_sized(
+                Vec2::new(260.0, 32.0),
+                egui::TextEdit::singleline(&mut self.new_inst_name)
+                    .hint_text(&hint)
+                    .margin(Margin::symmetric(10, 7))
+                    .font(body_font(12.5)),
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let add_lbl = if img_ready {
+                    "Create Instance"
+                } else {
+                    "Create & Download"
+                };
+                if action_button(
+                    ui,
+                    Some(if img_ready { IconKind::Plus } else { IconKind::Download }),
+                    add_lbl,
+                    BtnStyle::Primary,
+                    img_ready || !dl_active,
+                )
+                .clicked()
+                {
+                    let name = self.new_inst_name.clone();
+                    let api = self.new_inst_api;
+                    let flv = self.new_inst_flavor;
+                    self.create_instance(name, api, flv);
+                }
+                if !self.saved_instances.is_empty()
+                    && action_button(ui, None, "Cancel", BtnStyle::Ghost, true).clicked()
+                {
+                    self.new_inst_name.clear();
+                    self.instance_pane = InstancePane::Inspector(self.saved_instances[0].id);
+                }
+            });
+        });
+    }
+
+    fn render_storage_pane(&mut self, ui: &mut egui::Ui, dl_active: bool) {
+        let downloaded = self.inv_cache.installed_entries();
+        let total_bytes: u64 = downloaded.iter().map(|(_, _, sz)| *sz).sum();
+        let unused_bytes: u64 = downloaded
+            .iter()
+            .filter(|&&(api, flv, _)| self.image_usage_count(api, flv) == 0)
+            .map(|(_, _, sz)| *sz)
+            .sum();
+        let mut remove_img_req: Option<(u32, ImageFlavor)> = None;
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(
+                    RichText::new("Storage & Images")
+                        .font(bold_font(20.0))
+                        .color(TEXT_PRIMARY),
+                );
+                let summary = if unused_bytes > 0 {
+                    format!(
+                        "{} downloaded ({}) · {} unused and safe to remove",
+                        downloaded.len(),
+                        format_bytes_human(total_bytes),
+                        format_bytes_human(unused_bytes)
+                    )
+                } else {
+                    format!(
+                        "{} downloaded ({}) · all images currently in use",
+                        downloaded.len(),
+                        format_bytes_human(total_bytes)
+                    )
+                };
+                ui.label(
+                    RichText::new(summary)
+                        .font(body_font(12.5))
+                        .color(if unused_bytes > 0 { SEMANTIC_AMBER } else { TEXT_MUTED }),
+                );
+            });
+        });
+
+        ui.add_space(16.0);
+        hairline(ui);
+        ui.add_space(12.0);
+
+        if downloaded.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("No Android system images downloaded yet.")
+                        .font(bold_font(14.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Click '+ New' in the Instances roster to create an instance and download its base image.")
+                        .font(body_font(12.0))
+                        .color(TEXT_MUTED),
+                );
+            });
+            return;
+        }
+
+        for (i, &(api, flv, sz)) in downloaded.iter().enumerate() {
+            if i > 0 {
+                hairline(ui);
             }
+            ui.add_space(10.0);
+            let used_by = self.image_usage_count(api, flv);
+            let confirming = self.confirm_remove_image == Some((api, flv));
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Android {} · {}",
+                                api_to_android_ver(api),
+                                flv.short_label()
+                            ))
+                            .font(bold_font(14.0))
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("API {api} · {}", format_bytes_human(sz)))
+                                .font(mono_font(11.5))
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                    let use_txt = if used_by > 0 {
+                        format!(
+                            "In use by {used_by} {} — delete its instance first to remove this base image",
+                            if used_by == 1 { "instance" } else { "instances" }
+                        )
+                    } else {
+                        "Unused base image — remove to reclaim disk space".into()
+                    };
+                    ui.label(
+                        RichText::new(use_txt)
+                            .font(body_font(11.5))
+                            .color(if used_by > 0 { TEXT_MUTED } else { SEMANTIC_AMBER }),
+                    );
+                });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if used_by == 0 {
+                        if confirming {
+                            if action_button(ui, None, "Cancel", BtnStyle::Ghost, true).clicked() {
+                                self.confirm_remove_image = None;
+                            }
+                            if action_button(
+                                ui,
+                                Some(IconKind::Trash),
+                                "Confirm Remove",
+                                BtnStyle::Danger,
+                                !dl_active,
+                            )
+                            .clicked()
+                            {
+                                remove_img_req = Some((api, flv));
+                            }
+                        } else if action_button(
+                            ui,
+                            Some(IconKind::Trash),
+                            "Remove Image",
+                            BtnStyle::Danger,
+                            !dl_active,
+                        )
+                        .clicked()
+                        {
+                            self.confirm_remove_image = Some((api, flv));
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "{used_by} {}",
+                                if used_by == 1 { "instance" } else { "instances" }
+                            ))
+                            .font(mono_font(11.5))
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                });
+            });
+            ui.add_space(10.0);
+        }
+
+        if let Some((api, flv)) = remove_img_req {
+            self.remove_unused_image(api, flv);
         }
     }
 
@@ -4191,8 +4667,18 @@ impl ValkyrLauncher {
                 }
             }
 
-            if action_button(ui, Some(IconKind::Save), "Save Profile", BtnStyle::Primary, true)
-                .clicked()
+            if action_button(
+                ui,
+                Some(IconKind::Save),
+                "Save Profile",
+                if self.editor_dirty {
+                    BtnStyle::Primary
+                } else {
+                    BtnStyle::Secondary
+                },
+                true,
+            )
+            .clicked()
             {
                 match save_profile(&self.editor_profile, &self.editor_path) {
                     Ok(()) => {
@@ -4482,29 +4968,39 @@ impl ValkyrLauncher {
             }
 
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 8.0, bg_app());
+            // Outer titanium bezel frame around the touch viewport
+            painter.rect_filled(rect, 12.0, bg_app());
             painter.rect_stroke(
                 rect,
-                8.0,
-                Stroke::new(1.0_f32, border_control()),
+                12.0,
+                Stroke::new(1.5_f32, border_control()),
                 egui::StrokeKind::Inside,
             );
 
-            // Subtle precision 8x4 alignment grid
+            // Subtle precision 8x4 alignment grid + center reticle
             for i in 1..8 {
                 let gx = rect.left() + rect.width() * (i as f32 / 8.0);
                 painter.line_segment(
-                    [Pos2::new(gx, rect.top()), Pos2::new(gx, rect.bottom())],
-                    Stroke::new(0.5_f32, Color32::from_rgb(24, 28, 38)),
+                    [Pos2::new(gx, rect.top() + 4.0), Pos2::new(gx, rect.bottom() - 4.0)],
+                    Stroke::new(0.5_f32, Color32::from_rgb(21, 26, 36)),
                 );
             }
             for i in 1..4 {
                 let gy = rect.top() + rect.height() * (i as f32 / 4.0);
                 painter.line_segment(
-                    [Pos2::new(rect.left(), gy), Pos2::new(rect.right(), gy)],
-                    Stroke::new(0.5_f32, Color32::from_rgb(24, 28, 38)),
+                    [Pos2::new(rect.left() + 4.0, gy), Pos2::new(rect.right() - 4.0, gy)],
+                    Stroke::new(0.5_f32, Color32::from_rgb(21, 26, 36)),
                 );
             }
+            let c = rect.center();
+            painter.line_segment(
+                [Pos2::new(c.x - 6.0, c.y), Pos2::new(c.x + 6.0, c.y)],
+                Stroke::new(0.8_f32, border_hairline()),
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 6.0)],
+                Stroke::new(0.8_f32, border_hairline()),
+            );
 
             // Active drag crosshair guides + coordinate HUD
             if let Some(target) = self.dragging {
@@ -4714,18 +5210,18 @@ impl ValkyrLauncher {
                     {
                         self.awaiting_rebind = !self.awaiting_rebind;
                     }
-                    if ui
-                        .checkbox(
-                            &mut tap.skill_shot,
-                            RichText::new("MOBA Skill-Shot Aim")
-                                .font(body_font(12.0))
-                                .color(TEXT_PRIMARY),
-                        )
-                        .changed()
+                    ui.label(
+                        RichText::new("MOBA Skill-Shot")
+                            .font(body_font(12.0))
+                            .color(TEXT_SECONDARY),
+                    );
+                    if segmented_control(ui, &mut tap.skill_shot, &[(false, "Tap"), (true, "Aim")])
                     {
                         self.editor_dirty = true;
                     }
-                    if action_button(ui, None, "Delete", BtnStyle::Danger, true).clicked() {
+                    if action_button(ui, Some(IconKind::Trash), "Delete", BtnStyle::Ghost, true)
+                        .clicked()
+                    {
                         delete_me = true;
                     }
                 });
@@ -4748,15 +5244,16 @@ impl ValkyrLauncher {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                if ui
-                    .checkbox(
-                        &mut self.editor_profile.mouse_look.enabled,
-                        RichText::new("FPS Mouse-Look (~ Cursor-Lock & LMB Fire)")
-                            .font(body_font(12.5))
-                            .color(TEXT_PRIMARY),
-                    )
-                    .changed()
-                {
+                ui.label(
+                    RichText::new("FPS Mouse-Look (~)")
+                        .font(body_font(12.5))
+                        .color(TEXT_SECONDARY),
+                );
+                if segmented_control(
+                    ui,
+                    &mut self.editor_profile.mouse_look.enabled,
+                    &[(true, "On"), (false, "Off")],
+                ) {
                     self.editor_dirty = true;
                 }
                 ui.label(RichText::new("Sensitivity").font(body_font(12.5)).color(TEXT_SECONDARY));
@@ -4790,12 +5287,106 @@ impl ValkyrLauncher {
     }
 
     fn render_hardware_tab(&mut self, ui: &mut egui::Ui, dl_active: bool) {
-        ui.label(
-            RichText::new("Hardware & Engine")
-                .font(bold_font(20.0))
-                .color(TEXT_PRIMARY),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Hardware & Engine")
+                    .font(bold_font(20.0))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_button(
+                    ui,
+                    Some(IconKind::Reset),
+                    "Re-Probe",
+                    BtnStyle::Secondary,
+                    true,
+                )
+                .clicked()
+                {
+                    self.hw = HardwareSnapshot::probe();
+                    self.log("Re-probed WHPX, XApic, DXGI GPU, Vulkan, and ADB.");
+                }
+            });
+        });
         ui.add_space(14.0);
+
+        // --- 4-Tile System Readiness Strip ---
+        let vk_short = self
+            .hw
+            .gpu
+            .vulkan_version
+            .map(|(a, b, _)| format!("Vulkan {a}.{b}"))
+            .unwrap_or_else(|| "No Vulkan".into());
+        let tiles: &[(&str, String, String, bool)] = &[
+            (
+                "HYPERVISOR",
+                if self.hw.whpx_ok { "WHPX Active".into() } else { "Disabled".into() },
+                if self.hw.xapic_ok { "XApic SMP enabled".into() } else { "Enable in Windows Features".into() },
+                self.hw.whpx_ok,
+            ),
+            (
+                "GRAPHICS",
+                short_gpu_name(&self.hw.gpu.adapter_name),
+                format!("{} · {} MiB VRAM", vk_short, self.hw.gpu.dedicated_vram_mb),
+                self.hw.gpu.vulkan_version.is_some(),
+            ),
+            (
+                "EMULATOR ENGINE",
+                if self.hw.gpu_runtime_path.is_some() { "Ready".into() } else { "Not Installed".into() },
+                if self.hw.gpu_runtime_path.is_some() { "Google WHPX + gfxstream".into() } else { "Click Install below".into() },
+                self.hw.gpu_runtime_path.is_some(),
+            ),
+            (
+                "ADB BRIDGE",
+                if self.hw.adb_path.is_some() { "Connected".into() } else { "Not Found".into() },
+                if self.hw.adb_path.is_some() { "APK, Debloat & Magisk ready".into() } else { "Install platform-tools".into() },
+                self.hw.adb_path.is_some(),
+            ),
+        ];
+        ui.columns(4, |cols| {
+            for (i, (eyebrow, value, sub, ok)) in tiles.iter().enumerate() {
+                let desired = Vec2::new(cols[i].available_width(), 82.0);
+                let (rect, _) = cols[i].allocate_exact_size(desired, Sense::hover());
+                let p = cols[i].painter();
+                p.rect_filled(rect, 9.0, bg_surface());
+                p.rect_stroke(
+                    rect,
+                    9.0,
+                    Stroke::new(1.0_f32, border_hairline()),
+                    egui::StrokeKind::Inside,
+                );
+                p.circle_filled(
+                    Pos2::new(rect.right() - 14.0, rect.top() + 16.0),
+                    3.5,
+                    if *ok { ACCENT } else { SEMANTIC_AMBER },
+                );
+                p.text(
+                    Pos2::new(rect.left() + 14.0, rect.top() + 12.0),
+                    egui::Align2::LEFT_TOP,
+                    *eyebrow,
+                    bold_font(10.0),
+                    TEXT_MUTED,
+                );
+                let g = p.layout(
+                    value.clone(),
+                    bold_font(14.0),
+                    TEXT_PRIMARY,
+                    (rect.width() - 28.0).max(60.0),
+                );
+                p.galley(Pos2::new(rect.left() + 14.0, rect.top() + 30.0), g, TEXT_PRIMARY);
+                p.text(
+                    Pos2::new(rect.left() + 14.0, rect.bottom() - 24.0),
+                    egui::Align2::LEFT_TOP,
+                    sub,
+                    mono_font(10.0),
+                    TEXT_MUTED,
+                );
+            }
+        });
+        ui.add_space(16.0);
+
+        section_eyebrow(ui, "DIAGNOSTICS & PATHS");
+        ui.add_space(8.0);
 
         surface_card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -4874,28 +5465,20 @@ impl ValkyrLauncher {
                 ui.add_space(7.0);
             }
 
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if action_button(ui, Some(IconKind::Reset), "Re-Probe Hardware", BtnStyle::Secondary, true)
-                    .clicked()
-                {
-                    self.hw = HardwareSnapshot::probe();
-                    self.log("Re-probed WHPX, XApic, DXGI GPU, Vulkan, and ADB.");
-                }
-                if self.hw.gpu_runtime_path.is_none()
-                    && action_button(
-                        ui,
-                        Some(IconKind::Download),
-                        "Install Google Emulator",
-                        BtnStyle::Primary,
-                        !dl_active,
-                    )
-                    .clicked()
+            if self.hw.gpu_runtime_path.is_none() {
+                ui.add_space(10.0);
+                if action_button(
+                    ui,
+                    Some(IconKind::Download),
+                    "Install Google Emulator",
+                    BtnStyle::Primary,
+                    !dl_active,
+                )
+                .clicked()
                 {
                     self.start_install_gpu_runtime();
                 }
-            });
+            }
         });
     }
 
