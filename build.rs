@@ -7,7 +7,7 @@ fn main() {
         res.set("CompanyName", "swiftxzs");
         res.set("InternalName", "valkyr");
         res.set("OriginalFilename", "valkyr.exe");
-        res.set("FileDescription", "Valkyr — Pure-Rust Windows Android Emulator");
+        res.set("FileDescription", "Valkyr — Native Windows Android Emulator Frontend");
         res.set("LegalCopyright", "Copyright (c) 2026 swiftxzs");
         if let Err(e) = res.compile() {
             if std::env::var("PROFILE").as_deref() == Ok("release") {

@@ -1,7 +1,7 @@
 # Valkyr — Product Context
 
 ## Purpose
-Valkyr is a lightweight (~4 MB), pure-Rust Windows Android emulator (`WHPX` + `Vulkan 1.4`) with zero Electron, zero ads, and zero telemetry. It lets Windows users download, configure, root (Magisk), debloat, keymap, and launch official Android 11–16 (Google Play Store + ARM64) instances in one native desktop window.
+Valkyr is a lightweight (~4 MB) native Windows Android emulator frontend built in Rust, powered by **Google's official Android Emulator (`WHPX` + `Vulkan 1.4`)** with zero Electron, zero ads, and zero telemetry. It lets Windows users create, download, configure, root (Magisk), debloat, keymap, clean up storage for, and launch official Android 11–16 (Google Play or Clean `google_apis` + ARM64) instances in one native desktop window.
 
 ## Surface Mode
 **Operate** — users open Valkyr to launch, tune, root, update, or keymap Android instances quickly and reliably. Clarity, immediate status visibility, familiar desktop controls, and zero-friction recovery always outrank decorative styling.

@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/images/valkyr-logo.png" width="112" height="112" alt="Valkyr — Pure-Rust Windows Android Emulator" />
+  <img src="docs/images/valkyr-logo.png" width="112" height="112" alt="Valkyr — Native Windows Android Emulator Frontend" />
 </p>
 
-<h1 align="center">Valkyr — Pure-Rust Windows Android Emulator</h1>
+<h1 align="center">Valkyr — Native Windows Android Emulator Frontend</h1>
 
 <p align="center">
-  <strong>Lightweight (~4 MB) native Rust Windows Android emulator powered by Google's official Android Emulator (WHPX + Hardware Vulkan).</strong><br/>
-  Android 11–16 with Google Play Store + ARM64 (<code>libndk_translation</code>), <strong>1-Click Magisk Root / Unroot</strong>, <strong>built-in Auto-Updater &amp; resumable downloads</strong>, 60–240 FPS Vulkan rendering, live Portrait/Landscape rotation, Phone Model Spoofer, 1-click Gaming Debloat, External Keyboard connector, and interactive Keymap Studio.
+  <strong>Lightweight (~4 MB) native Rust Windows frontend for Google's official Android Emulator (WHPX + Hardware Vulkan).</strong><br/>
+  Multi-instance Android 11–16 (Google Play + ARM64 or Clean No-Play-Store <code>userdebug</code>), <strong>1-Click Magisk Root / Unroot</strong>, <strong>built-in Auto-Updater &amp; resumable downloads</strong>, 60–240 FPS Vulkan rendering, live Portrait/Landscape rotation, Phone Model Spoofer, 1-click Gaming Debloat, External Keyboard connector, and interactive Keymap Studio.
 </p>
 
 <p align="center">
@@ -14,7 +14,7 @@
   <a href="https://github.com/swiftxzs/valkyr/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/swiftxzs/valkyr/total?color=0f766e" /></a>
   <a href="https://github.com/swiftxzs/valkyr/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/swiftxzs/valkyr/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="#get-started"><img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-1674ca" /></a>
-  <a href="#architecture"><img alt="Pure Rust WHPX + Vulkan" src="https://img.shields.io/badge/Rust-WHPX%20%2B%20Vulkan-087e82" /></a>
+  <a href="#architecture"><img alt="Rust + Google WHPX/Vulkan" src="https://img.shields.io/badge/Rust-WHPX%20%2B%20Vulkan-087e82" /></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-365469" /></a>
 </p>
 
@@ -28,10 +28,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/valkyr-demo.gif" alt="Live animated walkthrough of Valkyr — Pure-Rust Windows Android Emulator: Android 11–16 instances, toggleable Console, Keymap Studio (FPS & MOBA), Hardware & Engine diagnostics, and About auto-updater" />
+  <img src="docs/images/valkyr-demo.gif" alt="Live animated walkthrough of Valkyr — Native Windows Android Emulator Frontend: Android 11–16 instances, toggleable Console, Keymap Studio (FPS & MOBA), Hardware & Engine diagnostics, and About auto-updater" />
 </p>
 
-**Valkyr** is a single-binary (~4 MB) native Rust Windows Android emulator with **no Electron, no bundled browser, and zero telemetry**. It pairs a fast `egui` launcher with **Google's official Android Emulator (`WHPX` + `gfxstream` Vulkan 1.4)** running unmodified Android 11–16 Google Play Store + ARM64 images — automatically forcing NVIDIA/discrete High-Performance GPU selection, P-core process priority, stripped idle peripherals, 1024 MB ART heap, and 60/120/165/240 Hz fixed performance mode.
+**Valkyr** is a single-binary (~4 MB) native Rust Windows frontend for Android emulation with **no Electron, no bundled browser, and zero telemetry**. It pairs a fast `egui` launcher and input/rooting toolkit with **Google's official Android Emulator (`WHPX` + `gfxstream` Vulkan 1.4)** running unmodified Android 11–16 Google Play Store + ARM64 (or Clean `google_apis` `userdebug`) images — automatically forcing NVIDIA/discrete High-Performance GPU selection, P-core process priority, stripped idle peripherals, 1024 MB ART heap, and 60/120/165/240 Hz fixed performance mode (plus an optional experimental `--pure-rust` WHPX VMM).
 
 ## What you can do
 
@@ -77,7 +77,7 @@
 - Vulkan-capable GPU (verified on **NVIDIA GeForce RTX 5070 Laptop GPU · Vulkan 1.4.357**)
 
 ### Quick start (Windows Installer or Portable)
-1. Download **[`Valkyr-0.5.4.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB per-user Windows installer — no UAC needed, adds Start Menu & Desktop shortcuts + `PATH`) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
+1. Download **[`Valkyr-0.5.5.msi`](https://github.com/swiftxzs/valkyr/releases/latest)** (~2.4 MB per-user Windows installer — no UAC needed, adds Start Menu & Desktop shortcuts + `PATH`) or grab the portable [`valkyr.exe`](https://github.com/swiftxzs/valkyr/releases/latest).
 2. Open **Valkyr** from the Start Menu or Desktop shortcut (zero console window flash).
 3. Click **Install 3D Runtime** (one-time) and **Download** on **Android 14 · Google Play + ARM64** (recommended) or **Android 11 / 12L** (lowest RAM + 32-bit ARM support).
 4. Click **Launch Android** — use **Gaming Debloat** for smoother frame pacing, **Root (Magisk)** for 1-click Magisk v31.1 root + Zygisk + `resetprop` spoofing, or click **Console** in the footer to toggle live emulator logs.
@@ -130,7 +130,7 @@ cargo build --release
 # Install an APK directly via ADB
 .\valkyr.exe --apk .\game.apk
 
-# Boot real Android 14 on Valkyr's built-in pure-Rust WHPX SMP VMM (ADB on 127.0.0.1:5555)
+# Experimental: boot Android 14 on Valkyr's built-in Rust WHPX SMP VMM (ADB on 127.0.0.1:5555)
 .\valkyr.exe --android 34 --pure-rust --vcpus 4
 
 # Built-in WHPX + Direct3D 11 DXGI Flip-Model hardware benchmark window

@@ -5511,7 +5511,7 @@ impl ValkyrLauncher {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Valkyr · Android Emulator")
+                            RichText::new("Valkyr · Android Emulator Frontend")
                                 .font(bold_font(17.0))
                                 .color(TEXT_PRIMARY),
                         );
@@ -5525,7 +5525,7 @@ impl ValkyrLauncher {
                         );
                     });
                     ui.label(
-                        RichText::new("Pure-Rust Windows Android emulator · WHPX + Hardware Vulkan")
+                        RichText::new("Native Rust Windows frontend · Google WHPX + Hardware Vulkan Engine")
                             .font(body_font(12.5))
                             .color(TEXT_SECONDARY),
                     );
@@ -5541,7 +5541,7 @@ impl ValkyrLauncher {
 
             let rows: &[(&str, String, Color32)] = &[
                 ("App Version", format!("v{CURRENT_VERSION}"), ACCENT),
-                ("Architecture", "Windows x64 (Pure Rust · Native Win32/DXGI/WHPX)".into(), TEXT_PRIMARY),
+                ("Architecture", "Windows x64 (Rust Native UI + Google WHPX/Vulkan Engine)".into(), TEXT_PRIMARY),
                 ("Installation Type", install_kind.label().into(), TEXT_PRIMARY),
                 ("Executable Path", exe_path, TEXT_SECONDARY),
                 ("Data Directory", data_dir.display().to_string(), TEXT_SECONDARY),
@@ -5888,7 +5888,7 @@ pub fn run_launcher() -> Result<(), String> {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Valkyr · Android Emulator")
+            .with_title("Valkyr · Android Emulator Frontend")
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([980.0, 620.0])
             .with_icon(Arc::new(icon)),

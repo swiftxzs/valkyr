@@ -1,15 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Valkyr — High-performance Windows Android gaming emulator & WHPX hypervisor in pure Rust.
+//! Valkyr — Native Windows Android Emulator Frontend (Rust + Google WHPX/Vulkan Engine).
 //!
 //! Architecture:
-//! - Hardware virtualization via Windows Hypervisor Platform (`WHPX` / `WinHvPlatform.dll`)
-//!   with SMP multi-vCPU, in-hypervisor XApic, IOAPIC (`0xFEC0_0000`), Dual 8259 PIC,
-//!   ACPI 2.0+ tables (RSDP/XSDT/FADT/MADT/DSDT), and `WinHvEmulation.dll` emulation
-//! - Spec-compliant Split VirtIO-MMIO v2 devices (`virtio-blk`, `virtio-gpu` 2D/3D
-//!   `virgl`/`gfxstream`, `virtio-input`, `virtio-console`) + 16550A COM1 UART
-//! - Linux/Android GKI x86_64 `bzImage` loader + built-in 64-bit WHPX hardware demo
-//! - Interactive native Win32 + Direct3D 11 DXGI Flip-Model studio frontend
-//! - Official Google Play Store + ARM64 Android 11–16 `x86_64` image catalog/downloader + ADB integration
+//! - Primary runtime: native Rust launcher, WinHTTP downloader, keymapper, HUD overlay, Magisk
+//!   patcher & ADB manager driving Google's official Android Emulator (WHPX + Vulkan 1.4 `gfxstream`)
+//! - Experimental built-in VMM (`--pure-rust`): Windows Hypervisor Platform (`WinHvPlatform.dll`)
+//!   SMP multi-vCPU, in-hypervisor XApic, IOAPIC (`0xFEC0_0000`), Dual 8259 PIC, ACPI 2.0+ tables,
+//!   `WinHvEmulation.dll`, and Split VirtIO devices (`blk`, `gpu`, `input`, `console`, `vsock`)
 
 mod acpi;
 mod adb;
@@ -40,7 +37,7 @@ use vmm::{SharedFramebuffer, VmConfig, VmTelemetry, WhpxVm, default_linux_cmdlin
 
 fn print_help() {
     println!(
-        "Valkyr v{} — Pure-Rust Windows WHPX + Vulkan Android Emulator\n\
+        "Valkyr v{} — Native Windows Android Emulator Frontend (Rust + Google WHPX/Vulkan Engine)\n\
          \n\
          USAGE:\n\
            valkyr                      Open the Valkyr Android Emulator GUI\n\
@@ -71,7 +68,7 @@ fn print_help() {
            --input-mode <joystick|manual|external>  Initial input mode (F8 cycles live in-game)\n\
            --no-hud                    Start with transparent in-game HUD overlay hidden (F10 toggles)\n\
            --keymap <fps|moba|action|PATH>  Keymap profile for Joystick mode (F9 hot-reload)\n\
-           --pure-rust                 Force Valkyr's built-in pure-Rust WHPX VMM (with --android)\n\
+           --pure-rust                 Force Valkyr's experimental built-in Rust WHPX VMM (with --android)\n\
            --headless                  Run WHPX guest headless (serial console / benchmark mode)\n\
            --timeout-secs <N>          Stop headless Linux/Android guest cleanly after N seconds\n\
            --frames <N>                Stop built-in WHPX guest after N rendered frames (0 = continuous)\n\

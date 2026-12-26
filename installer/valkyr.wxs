@@ -10,7 +10,7 @@
            UpgradeCode="B84F2A19-6E3C-4B7A-91D5-3C0E8A4F2B61"
            Scope="perUser"
            Compressed="yes">
-    <SummaryInformation Description="Valkyr — Pure-Rust Windows Android Emulator" />
+    <SummaryInformation Description="Valkyr — Native Windows Android Emulator Frontend" />
 
     <!-- Replace older OR same-version rebuilds cleanly without duplicate Apps & Features entries. -->
     <MajorUpgrade AllowSameVersionUpgrades="yes"
@@ -29,7 +29,7 @@
 
     <Icon Id="ValkyrIcon.ico" SourceFile="$(var.Root)\assets\valkyr.ico" />
     <Property Id="ARPPRODUCTICON" Value="ValkyrIcon.ico" />
-    <Property Id="ARPCOMMENTS" Value="Pure-Rust Windows Android emulator (WHPX + Vulkan 1.4)" />
+    <Property Id="ARPCOMMENTS" Value="Native Windows Android emulator frontend (Rust + Google WHPX/Vulkan Engine)" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/swiftxzs/valkyr" />
     <Property Id="ARPHELPLINK" Value="https://github.com/swiftxzs/valkyr/issues" />
 
@@ -72,7 +72,7 @@
       <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="E49C7B12-8D51-4F3A-A628-9B14C0E7D5A2">
         <Shortcut Id="StartMenuValkyr"
                   Name="Valkyr"
-                  Description="Valkyr — Pure-Rust Windows Android Emulator"
+                  Description="Valkyr — Native Windows Android Emulator Frontend"
                   Target="[#ValkyrExe]"
                   WorkingDirectory="INSTALLFOLDER"
                   Icon="ValkyrIcon.ico">
@@ -89,7 +89,7 @@
       <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="F17A3D84-2C69-4E1B-8F03-5A6C9D2E4B18">
         <Shortcut Id="DesktopValkyr"
                   Name="Valkyr"
-                  Description="Valkyr — Pure-Rust Windows Android Emulator"
+                  Description="Valkyr — Native Windows Android Emulator Frontend"
                   Target="[#ValkyrExe]"
                   WorkingDirectory="INSTALLFOLDER"
                   Icon="ValkyrIcon.ico">
