@@ -3843,67 +3843,6 @@ impl ValkyrLauncher {
             });
         });
 
-        // Live Session Controls (appear cleanly only while this instance is running)
-        if let Some((port, false)) = running_info {
-            ui.add_space(14.0);
-            Frame::NONE
-                .fill(ACCENT_TINT)
-                .stroke(Stroke::new(1.0_f32, ACCENT_BORDER))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(
-                            RichText::new(format!("Live · emulator-{port}"))
-                                .font(mono_font(11.5))
-                                .color(ACCENT_TEXT_SOFT),
-                        );
-                        ui.add_space(4.0);
-                        if action_button(
-                            ui,
-                            Some(IconKind::Tune),
-                            if opt_active { "Optimizing..." } else { "Gaming Debloat" },
-                            BtnStyle::Secondary,
-                            !opt_active,
-                        )
-                        .clicked()
-                        {
-                            debloat_req = Some((true, port));
-                        }
-                        if action_button(
-                            ui,
-                            None,
-                            "Restore Apps",
-                            BtnStyle::Ghost,
-                            !opt_active,
-                        )
-                        .clicked()
-                        {
-                            debloat_req = Some((false, port));
-                        }
-                        if action_button(
-                            ui,
-                            Some(IconKind::Terminal),
-                            "ADB Shell",
-                            BtnStyle::Secondary,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            shell_port_req = Some(port);
-                        }
-                        let rot_lbl = if inst_land { "Rotate Portrait" } else { "Rotate Landscape" };
-                        if action_button(ui, Some(IconKind::Reset), rot_lbl, BtnStyle::Ghost, true)
-                            .clicked()
-                        {
-                            rotate_req = Some(!inst_land);
-                        }
-                    });
-                });
-        }
-
         ui.add_space(18.0);
         hairline(ui);
         ui.add_space(16.0);
@@ -4150,6 +4089,69 @@ impl ValkyrLauncher {
                             } else {
                                 Some(inst_id)
                             };
+                        }
+                    });
+                    ui.end_row();
+
+                    row_lbl(ui, "Tools");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let live_port = match running_info {
+                            Some((port, false)) => Some(port),
+                            _ => None,
+                        };
+                        let debloat_resp = action_button(
+                            ui,
+                            Some(IconKind::Tune),
+                            if opt_active { "Optimizing..." } else { "Gaming Debloat" },
+                            BtnStyle::Secondary,
+                            live_port.is_some() && !opt_active,
+                        )
+                        .on_hover_text(if live_port.is_some() {
+                            "Disable background bloat apps, set 0x animations, and free RAM on this running instance"
+                        } else {
+                            "Launch this instance first to run Gaming Debloat"
+                        });
+                        if let Some(port) = live_port
+                            && debloat_resp.clicked()
+                        {
+                            debloat_req = Some((true, port));
+                        }
+
+                        let restore_resp = action_button(
+                            ui,
+                            Some(IconKind::Reset),
+                            "Restore Apps",
+                            BtnStyle::Secondary,
+                            live_port.is_some() && !opt_active,
+                        )
+                        .on_hover_text(if live_port.is_some() {
+                            "Re-enable default Android apps and restore 1.0x animations"
+                        } else {
+                            "Launch this instance first to restore disabled apps"
+                        });
+                        if let Some(port) = live_port
+                            && restore_resp.clicked()
+                        {
+                            debloat_req = Some((false, port));
+                        }
+
+                        let adb_resp = action_button(
+                            ui,
+                            Some(IconKind::Terminal),
+                            "ADB Shell",
+                            BtnStyle::Secondary,
+                            live_port.is_some(),
+                        )
+                        .on_hover_text(if let Some(port) = live_port {
+                            format!("Open interactive ADB shell on emulator-{port}")
+                        } else {
+                            "Launch this instance first to open ADB Shell".into()
+                        });
+                        if let Some(port) = live_port
+                            && adb_resp.clicked()
+                        {
+                            shell_port_req = Some(port);
                         }
                     });
                     ui.end_row();
